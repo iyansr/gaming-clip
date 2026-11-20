@@ -334,7 +334,7 @@ export async function generateSocial(
     for (let attempt = 0; attempt < ATTEMPTS && !posts; attempt++) {
       signal?.throwIfAborted();
       try {
-        posts = parseSocial(await chatJson(messages, signal), sourceCredit(project.source?.input));
+        posts = parseSocial(await chatJson("social", messages, signal), sourceCredit(project.source?.input));
       } catch (error) {
         if (!(error instanceof SocialFormatError)) throw error;
         failure = error.message;

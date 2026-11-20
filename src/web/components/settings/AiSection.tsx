@@ -1,11 +1,12 @@
 import { CheckCircle2, Loader2, XCircle } from "lucide-react";
 import { useId, useState } from "react";
 
+import { LLM_EFFORTS, MODEL_NAME_PATTERN, type LlmEffort } from "../../../shared/settings";
 import { api, errorMessage } from "../../lib/api";
 import { cn } from "../../lib/format";
 import type { AiMode } from "../../lib/settings";
 import { Badge, Button } from "../ui";
-import { envNote, Section, TextField, type SectionProps } from "./parts";
+import { envNote, Section, SelectField, TextField, type SectionProps } from "./parts";
 
 const MODES: { id: AiMode; title: string; text: string }[] = [
   {
@@ -29,6 +30,22 @@ const MODES: { id: AiMode; title: string; text: string }[] = [
     text: "Anthropic's Claude, or another service that uses the same format.",
   },
 ];
+
+const EFFORT_LABELS: Record<LlmEffort, string> = {
+  auto: "Auto (model default)",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  max: "Max",
+};
+const EFFORT_OPTIONS = LLM_EFFORTS.map((effort) => ({ value: effort, label: EFFORT_LABELS[effort] }));
+
+/** Inline hint for a model override the server would reject; empty text is fine (it means the default). */
+function modelError(value: string): string | null {
+  const text = value.trim();
+  if (text === "" || MODEL_NAME_PATTERN.test(text)) return null;
+  return "Use only letters, numbers and . _ : / @ + - (starting with a letter or number).";
+}
 
 interface TestResult {
   ok: boolean;
@@ -64,6 +81,10 @@ export function AiSection({ settings, draft, update, saveFirst, dirty }: Props) 
       setTesting(false);
     }
   };
+
+  const customCommand = settings.sources.aiMode === "env" && settings.envVars.aiMode === "LLM_COMMAND";
+  const defaultModel = usesApi ? draft.llmModel.trim() : "";
+  const taskPlaceholder = defaultModel || "Same as default";
 
   return (
     <Section
@@ -203,6 +224,64 @@ export function AiSection({ settings, draft, update, saveFirst, dirty }: Props) 
             )}
           </div>
         </div>
+      )}
+
+      {draft.aiMode !== "off" && (
+        <fieldset className="flex flex-col gap-3 border-t border-zinc-800 pt-4" disabled={customCommand}>
+          <legend className="mb-1 text-xs font-medium text-zinc-300">Per task</legend>
+          <p className="text-xs text-zinc-400">
+            Each job can ask a different model of the same AI. Leave a field empty to use the default model.
+          </p>
+          {customCommand && (
+            <p className="text-xs text-amber-300">
+              Your command from <code className="rounded bg-zinc-800 px-1">LLM_COMMAND</code> picks its own model, so
+              these model names and thinking levels are ignored.
+            </p>
+          )}
+          <TextField
+            label="Find moments: model"
+            value={draft.highlightModel}
+            onChange={(highlightModel) => update({ highlightModel })}
+            placeholder={taskPlaceholder}
+            note={
+              modelError(draft.highlightModel) && (
+                <span className="text-red-300">{modelError(draft.highlightModel)}</span>
+              )
+            }
+          />
+          <SelectField
+            label="Find moments: thinking level"
+            value={draft.highlightEffort}
+            onChange={(highlightEffort) => update({ highlightEffort: highlightEffort as LlmEffort })}
+            options={EFFORT_OPTIONS}
+            help="Higher levels find better moments but are slower and cost more. Some models or local servers reject this setting. Use Auto then."
+          />
+          <TextField
+            label="AI edit: model"
+            value={draft.autoeditModel}
+            onChange={(autoeditModel) => update({ autoeditModel })}
+            placeholder={taskPlaceholder}
+            note={
+              modelError(draft.autoeditModel) && <span className="text-red-300">{modelError(draft.autoeditModel)}</span>
+            }
+          />
+          <SelectField
+            label="AI edit: thinking level"
+            value={draft.autoeditEffort}
+            onChange={(autoeditEffort) => update({ autoeditEffort: autoeditEffort as LlmEffort })}
+            options={EFFORT_OPTIONS}
+            help="Higher levels plan better edits but are slower and cost more."
+          />
+          <TextField
+            label="Post text (captions): model"
+            value={draft.socialModel}
+            onChange={(socialModel) => update({ socialModel })}
+            placeholder={taskPlaceholder}
+            note={
+              modelError(draft.socialModel) && <span className="text-red-300">{modelError(draft.socialModel)}</span>
+            }
+          />
+        </fieldset>
       )}
 
       {draft.aiMode !== "off" && (

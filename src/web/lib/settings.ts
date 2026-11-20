@@ -1,4 +1,5 @@
 import type { AiCommandPreset, AiMode, PublicSettings, SettingValues } from "../../core/settings";
+import type { LlmEffort } from "../../shared/settings";
 
 export type { AiCommandPreset, AiMode };
 
@@ -18,6 +19,12 @@ export interface Draft {
   aiMode: AiMode;
   llmCommandPreset: AiCommandPreset | null;
   llmModel: string;
+  /** Per-task model names; empty means "use the default model above". */
+  highlightModel: string;
+  autoeditModel: string;
+  socialModel: string;
+  highlightEffort: LlmEffort;
+  autoeditEffort: LlmEffort;
   llmBaseUrl: string;
   apiKey: string;
   clearApiKey: boolean;
@@ -35,6 +42,11 @@ export function draftFrom(settings: SettingsResponse): Draft {
     aiMode: values.aiMode,
     llmCommandPreset: values.llmCommandPreset,
     llmModel: values.llmModel,
+    highlightModel: values.highlightModel,
+    autoeditModel: values.autoeditModel,
+    socialModel: values.socialModel,
+    highlightEffort: values.highlightEffort,
+    autoeditEffort: values.autoeditEffort,
     llmBaseUrl: values.llmBaseUrl,
     apiKey: "",
     clearApiKey: false,
@@ -55,6 +67,12 @@ export function buildPatch(draft: Draft, settings: SettingsResponse): SettingsPa
   if (free("llmCommandPreset") && draft.llmCommandPreset !== values.llmCommandPreset)
     patch.llmCommandPreset = draft.llmCommandPreset;
   if (free("llmModel") && draft.llmModel.trim() !== values.llmModel) patch.llmModel = draft.llmModel;
+  for (const field of ["highlightModel", "autoeditModel", "socialModel"] as const) {
+    if (free(field) && draft[field].trim() !== values[field]) patch[field] = draft[field].trim();
+  }
+  for (const field of ["highlightEffort", "autoeditEffort"] as const) {
+    if (free(field) && draft[field] !== values[field]) patch[field] = draft[field];
+  }
   if (free("llmBaseUrl") && draft.llmBaseUrl.trim().replace(/\/+$/, "") !== values.llmBaseUrl)
     patch.llmBaseUrl = draft.llmBaseUrl;
   if (free("llmApiKey")) {

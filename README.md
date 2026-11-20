@@ -153,6 +153,12 @@ Click the gear icon at the top right of any page. No `.env` file is needed.
 | **Quality**         | Good for loud, reactive moments. Does not understand what happens. | Understands the story; slower because each run starts an agent session | Depends on the model. Small local models are weaker                            | Depends on the model                                   |
 | **Privacy**         | Nothing leaves your computer                                       | The transcript goes to that service                                    | The transcript goes to the provider (stays local with a local server)          | The transcript goes to the provider                    |
 
+**Model per task and thinking level.** The model name in Settings is the default for every AI task. Under it you can set a different model name for finding moments, for the AI edit and for post text; an empty field uses the default. Only the model name changes: the app or service, base URL and API key stay the same. Finding moments and the AI edit each also have a thinking level (Auto, Low, Medium, High, Max). Auto sends nothing, so the model's own default applies. Higher levels are slower and cost more tokens. How a level is passed on:
+
+- Claude Code preset: `--effort <level>`. Codex preset: `-c model_reasoning_effort=<level>`, where Max becomes `xhigh`.
+- Claude-compatible API: adaptive thinking (`thinking: {"type": "adaptive"}`) plus `output_config.effort` (low, medium, high, max) with a 16000 token output limit. Older models that reject adaptive thinking or the effort parameter (Claude 4.5 and before) are asked again with manual thinking: a budget of 2048, 4096, 8192 or 12000 tokens for Low to Max. With adaptive thinking the model still decides when to think; on simple chunks it may skip thinking even at High. OpenAI-compatible API: `reasoning_effort`, where Max is sent as `high` because most models reject `max`. Models that do not support reasoning effort return an error, so keep Auto for those.
+- A custom `LLM_COMMAND` ignores model overrides and thinking levels.
+
 If the AI call fails, the project falls back to the built-in method and shows a warning. The Claude Code preset runs `claude -p --tools ""` and the Codex preset runs `codex exec --skip-git-repo-check --sandbox read-only --ephemeral -`.
 
 API access goes through [Anvia](https://anvia.dev). Examples for `.env`:

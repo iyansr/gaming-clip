@@ -864,6 +864,7 @@ async function llmHighlights(
       const index = next++;
       if (index >= chunks.length) return;
       const raw = await chatJson(
+        "highlights",
         [
           LLM_SYSTEM,
           {

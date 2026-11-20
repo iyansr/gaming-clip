@@ -735,7 +735,7 @@ export async function generateEdit(
       for (let attempt = 0; attempt < ATTEMPTS && !planned; attempt++) {
         signal?.throwIfAborted();
         try {
-          planned = timelineFromAnswer(await chatJson(messages, signal), input);
+          planned = timelineFromAnswer(await chatJson("autoedit", messages, signal), input);
         } catch (error) {
           // Unusable answers (bad shape, broken or cut-off JSON) fall through to the heuristic edit below.
           if (!(error instanceof EditFormatError || error instanceof SyntaxError || error instanceof LlmTruncatedError))

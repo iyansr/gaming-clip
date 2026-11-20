@@ -112,6 +112,11 @@ describe("settings", () => {
       whisperModel: "large-v3-turbo-q5_0",
       defaultLanguage: "auto",
       renderJobs: 2,
+      highlightModel: "",
+      autoeditModel: "",
+      socialModel: "",
+      highlightEffort: "auto",
+      autoeditEffort: "auto",
     });
     expect(Object.values(defaults.sources).every((source) => source === "default")).toBe(true);
     expect(defaults.llmApiKeySet).toBe(false);
@@ -231,6 +236,15 @@ describe("settings", () => {
       ["base url not http", { llmBaseUrl: "file:///etc/passwd" }],
       ["base url not a url", { llmBaseUrl: "example" }],
       ["model not a string", { llmModel: 5 }],
+      ["override with shell syntax", { highlightModel: "gpt; rm -rf /" }],
+      ["override with a space", { autoeditModel: "my model" }],
+      ["override with a quote", { socialModel: "x'y" }],
+      ["override starting with a dash", { highlightModel: "--help" }],
+      ["override too long", { socialModel: "a".repeat(201) }],
+      ["override not a string", { autoeditModel: 5 }],
+      ["unknown effort", { highlightEffort: "ultra" }],
+      ["effort not a string", { highlightEffort: 3 }],
+      ["unknown edit effort", { autoeditEffort: "ultra" }],
       ["key with newline", { llmApiKey: "a\nb" }],
       ["unknown whisper model", { whisperModel: "huge" }],
       ["whisper model not downloaded", { whisperModel: "base" }],
@@ -261,6 +275,50 @@ describe("settings", () => {
     expect(preset.json.values).toMatchObject({ aiMode: "command", llmCommandPreset: "claude" });
     expect(preset.json.aiCommandPresets.map((entry: { id: string }) => entry.id)).toEqual(["claude", "codex"]);
     await server.stop();
+  }, 90_000);
+
+  test("task model overrides and the thinking level save, persist, clear and are never env-locked", async () => {
+    await rm(join(workspace, "settings.json"), { force: true });
+    const server = await start({ LLM_MODEL: "env-model" });
+    const saved = await patch(server, {
+      highlightModel: " claude-opus-5 ",
+      autoeditModel: "gpt-5.1",
+      socialModel: "meta/llama-3.1:8b@q4",
+      highlightEffort: "max",
+      autoeditEffort: "low",
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.json.values).toMatchObject({
+      llmModel: "env-model",
+      highlightModel: "claude-opus-5",
+      autoeditModel: "gpt-5.1",
+      socialModel: "meta/llama-3.1:8b@q4",
+      highlightEffort: "max",
+      autoeditEffort: "low",
+    });
+    expect(saved.json.sources).toMatchObject({
+      llmModel: "env",
+      highlightModel: "settings",
+      autoeditModel: "settings",
+      socialModel: "settings",
+      highlightEffort: "settings",
+      autoeditEffort: "settings",
+    });
+    const file = join(workspace, "settings.json");
+    expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
+      highlightModel: "claude-opus-5",
+      highlightEffort: "max",
+    });
+    // "" goes back to the default model and removes the saved value.
+    const cleared = await patch(server, { highlightModel: "", highlightEffort: "auto" });
+    expect(cleared.json.values).toMatchObject({
+      highlightModel: "",
+      highlightEffort: "auto",
+      autoeditModel: "gpt-5.1",
+    });
+    expect(JSON.parse(await readFile(file, "utf8"))).not.toHaveProperty("highlightModel");
+    await server.stop();
+    await rm(file, { force: true });
   }, 90_000);
 
   test("settings routes use the same request guards as every other route", async () => {

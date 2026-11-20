@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { chmod, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { MAX_PROMPT_CHARS, MAX_RENDER_JOBS } from "../shared/settings";
+import { LLM_EFFORTS, type LlmEffort, MAX_PROMPT_CHARS, MAX_RENDER_JOBS, MODEL_NAME_PATTERN } from "../shared/settings";
 import { WORKSPACE_DIR, whisperModelFile } from "./config";
 import { DEFAULT_HIGHLIGHT_GUIDANCE, DEFAULT_SOCIAL_GUIDANCE } from "./prompts";
 import { ConflictError, ValidationError } from "./store";
@@ -79,6 +79,11 @@ export const SETTING_FIELDS = [
   "renderJobs",
   "highlightPrompt",
   "socialPrompt",
+  "highlightModel",
+  "autoeditModel",
+  "socialModel",
+  "highlightEffort",
+  "autoeditEffort",
 ] as const;
 export type SettingField = (typeof SETTING_FIELDS)[number];
 
@@ -95,6 +100,13 @@ export interface SettingValues {
   highlightPrompt: string;
   /** Editable guidance of the post-text prompt; "" = the built-in default. */
   socialPrompt: string;
+  /** Model overrides per AI task; "" = the default model (`llmModel`). */
+  highlightModel: string;
+  autoeditModel: string;
+  socialModel: string;
+  /** Thinking level of the "find moments" and "AI edit" calls; "auto" = the model's or app's default. */
+  highlightEffort: LlmEffort;
+  autoeditEffort: LlmEffort;
 }
 
 export type SettingSource = "env" | "settings" | "default";
@@ -117,6 +129,11 @@ const DEFAULTS: SettingValues = {
   renderJobs: DEFAULT_RENDER_JOBS,
   highlightPrompt: "",
   socialPrompt: "",
+  highlightModel: "",
+  autoeditModel: "",
+  socialModel: "",
+  highlightEffort: "auto",
+  autoeditEffort: "auto",
 };
 
 export const settingsPath = () => join(WORKSPACE_DIR, "settings.json");
@@ -130,6 +147,10 @@ function isAiMode(value: unknown): value is AiMode {
 
 function isPreset(value: unknown): value is AiCommandPreset {
   return typeof value === "string" && Object.hasOwn(AI_COMMAND_PRESETS, value);
+}
+
+function isEffort(value: unknown): value is LlmEffort {
+  return typeof value === "string" && (LLM_EFFORTS as readonly string[]).includes(value);
 }
 
 function text(value: unknown, field: string, max = MAX_TEXT): string {
@@ -194,6 +215,21 @@ function parseField(field: SettingField, value: unknown): SettingValues[SettingF
     case "highlightPrompt":
     case "socialPrompt":
       return text(value, field, MAX_PROMPT_CHARS);
+    case "highlightModel":
+    case "autoeditModel":
+    case "socialModel": {
+      const name = text(value, field);
+      if (name !== "" && !MODEL_NAME_PATTERN.test(name)) {
+        throw new ValidationError(
+          `${field} must be empty (use the default model) or a model name of letters, digits and . _ : / @ + -`,
+        );
+      }
+      return name;
+    }
+    case "highlightEffort":
+    case "autoeditEffort":
+      if (!isEffort(value)) throw new ValidationError(`${field} must be one of ${LLM_EFFORTS.join(", ")}`);
+      return value;
     case "renderJobs":
       if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > MAX_RENDER_JOBS) {
         throw new ValidationError(`renderJobs must be a whole number from 1 to ${MAX_RENDER_JOBS}`);
@@ -267,6 +303,11 @@ function lockingEnv(field: SettingField): string | null {
     case "defaultLanguage":
     case "highlightPrompt":
     case "socialPrompt":
+    case "highlightModel":
+    case "autoeditModel":
+    case "socialModel":
+    case "highlightEffort":
+    case "autoeditEffort":
       return null;
   }
 }
@@ -305,23 +346,67 @@ export function getSettings(): EffectiveSettings {
   return resolve(readStored());
 }
 
+export type LlmTask = "highlights" | "autoedit" | "social";
+
 export interface LlmConfig {
   mode: AiMode;
-  /** Shell command for mode "command": LLM_COMMAND or the chosen preset's fixed command. */
+  /** Shell command for mode "command": LLM_COMMAND, or the chosen preset's command with the task's model/effort options. */
   command: string;
   provider: "openai" | "anthropic";
   baseUrl: string;
   apiKey: string;
+  /** The task's model override when set, else the default model. */
   model: string;
+  /** Thinking level for this call; "auto" for tasks without a thinking setting ("social", no task). */
+  effort: LlmEffort;
 }
 
-/** What `llm.ts` needs, resolved at call time. */
-export function getLlm(): LlmConfig {
+/** Which settings hold each task's model override and thinking level (null: the task has no thinking setting). */
+const TASK_FIELDS = {
+  highlights: { model: "highlightModel", effort: "highlightEffort" },
+  autoedit: { model: "autoeditModel", effort: "autoeditEffort" },
+  social: { model: "socialModel", effort: null },
+} as const satisfies Record<LlmTask, { model: SettingField; effort: SettingField | null }>;
+
+/**
+ * Reasoning-effort value each preset app understands. Codex tops out at "xhigh" (its levels are minimal, low, medium,
+ * high, xhigh), so our "max" maps there; Claude Code takes "max" as is.
+ */
+const PRESET_EFFORT = {
+  claude: { flag: (effort: Exclude<LlmEffort, "auto">) => `--effort ${effort}` },
+  codex: {
+    flag: (effort: Exclude<LlmEffort, "auto">) => `-c model_reasoning_effort=${effort === "max" ? "xhigh" : effort}`,
+  },
+} as const satisfies Record<AiCommandPreset, { flag: (effort: Exclude<LlmEffort, "auto">) => string }>;
+
+const PRESET_MODEL_FLAG = { claude: "--model", codex: "-m" } as const satisfies Record<AiCommandPreset, string>;
+
+/**
+ * The preset's command plus the task's model and effort options. Model names are already restricted to
+ * MODEL_NAME_PATTERN, so nothing here can carry shell syntax: on POSIX the single quotes are belt and braces, and on
+ * Windows (cmd.exe, where single quotes are literal characters) the pattern alone keeps the argument inert.
+ */
+function presetCommand(preset: AiCommandPreset, model: string, effort: LlmEffort): string {
+  const parts: string[] = [AI_COMMAND_PRESETS[preset].command];
+  if (model) parts.push(`${PRESET_MODEL_FLAG[preset]} ${process.platform === "win32" ? model : `'${model}'`}`);
+  if (effort !== "auto") parts.push(PRESET_EFFORT[preset].flag(effort));
+  return parts.join(" ");
+}
+
+/**
+ * What `llm.ts` needs, resolved at call time. Without a task this is the default configuration (what the Settings
+ * "Test" button checks). A custom LLM_COMMAND is opaque, so model overrides and effort never reach it.
+ */
+export function getLlm(task?: LlmTask): LlmConfig {
   const { values } = getSettings();
+  const fields = task ? TASK_FIELDS[task] : null;
+  const override = fields ? values[fields.model] : "";
+  const effort = fields?.effort ? values[fields.effort] : "auto";
   let command = "";
   if (values.aiMode === "command") {
     command =
-      envText("LLM_COMMAND") || (values.llmCommandPreset ? AI_COMMAND_PRESETS[values.llmCommandPreset].command : "");
+      envText("LLM_COMMAND") ||
+      (values.llmCommandPreset ? presetCommand(values.llmCommandPreset, override, effort) : "");
   }
   return {
     mode: values.aiMode,
@@ -329,7 +414,8 @@ export function getLlm(): LlmConfig {
     provider: values.aiMode === "anthropic" ? "anthropic" : "openai",
     baseUrl: values.llmBaseUrl,
     apiKey: values.llmApiKey,
-    model: values.llmModel,
+    model: override || values.llmModel,
+    effort,
   };
 }
 
@@ -350,8 +436,8 @@ function checkCombination(values: SettingValues, hasEnvCommand: boolean): void {
 /**
  * Applies a partial change and persists it. All-or-nothing: throws ValidationError (400) for a bad field or
  * unknown key and ConflictError (409) for a field an environment variable decides; nothing is written then.
- * `llmApiKey: ""`, `llmModel: ""`, `llmBaseUrl: ""`, `highlightPrompt: ""` and `socialPrompt: ""` clear the saved value
- * (the prompts then fall back to their built-in guidance).
+ * `llmApiKey: ""`, `llmModel: ""`, `llmBaseUrl: ""`, `highlightPrompt: ""`, `socialPrompt: ""` and the three task model
+ * overrides clear the saved value (the prompts then fall back to their built-in guidance, a task to the default model).
  */
 export async function updateSettings(patch: Record<string, unknown>): Promise<void> {
   const changes: StoredSettings = {};
