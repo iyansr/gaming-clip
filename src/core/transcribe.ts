@@ -56,6 +56,9 @@ const CUT_SEARCH_SECONDS = 30;
 const CUT_WINDOW_SECONDS = 0.5;
 /** Per-chunk resume cache inside the project directory. */
 const CHUNK_DIR = ".transcribe";
+/** Prefix of the warning for audio whose decode stayed suspect; the ranges follow. */
+const SUSPECT_WARNING =
+  "whisper emitted many one-second segments (a sign of a derailed decoder, or of scripted cutscene dialogue); captions may be wrong in";
 
 /** Presets accepted by `whisper-cli -dtw`. */
 const DTW_PRESETS = [
@@ -110,11 +113,13 @@ interface TimedWord {
 /**
  * whisper with flash attention off can derail into a run of segments that are all exactly 1.00 s long
  * (healthy output has few). Measured: derailed runs have 29-61 % such segments, healthy real recordings 0-8 %.
+ * Game cutscenes with clean, scripted dialogue also come out on whole seconds (measured 21-45 %) while the
+ * text stays usable, so this is a suspicion, not proof.
  */
-function isCollapsed(segments: RawSegment[]): boolean {
-  if (segments.length < COLLAPSE_MIN_SEGMENTS) return false;
+function oneSecondShare(segments: RawSegment[]): number {
+  if (segments.length < COLLAPSE_MIN_SEGMENTS) return 0;
   const oneSecond = segments.filter((segment) => (segment.offsets?.to ?? 0) - (segment.offsets?.from ?? 0) === 1000);
-  return oneSecond.length >= segments.length * COLLAPSE_ONE_SECOND_RATIO;
+  return oneSecond.length / segments.length;
 }
 
 /** `ggml-large-v3-turbo-q5_0` -> `large.v3.turbo`. */
@@ -283,6 +288,8 @@ interface DecodedChunk {
   notes: ChunkNote[];
   /** Sentences and non-speech annotations exactly as the single-run path emits them. */
   segments: Segment[];
+  /** Both decodes looked collapsed; the less collapsed one was kept. */
+  suspect: boolean;
 }
 
 const wavSeconds = (layout: WavLayout) => layout.dataLength / layout.blockAlign / layout.sampleRate;
@@ -383,7 +390,8 @@ async function planChunks(wavPath: string, layout: WavLayout): Promise<ChunkRang
 
 /**
  * One whisper run over one file (the whole audio or one chunk): whisper args, DTW word times, collapse detection
- * with a `-mc 0` retry, word placement and sentence splitting.
+ * with a `-mc 0` retry, word placement and sentence splitting. When the retry still looks collapsed, the attempt
+ * with fewer one-second segments is kept and flagged `suspect` instead of failing the whole transcription.
  */
 async function decodeChunk(
   wavPath: string,
@@ -433,14 +441,14 @@ async function decodeChunk(
 
   try {
     let raw = await decode([], 0, 0.9);
-    if (isCollapsed(raw.transcription ?? [])) {
+    const firstShare = oneSecondShare(raw.transcription ?? []);
+    let suspect = false;
+    if (firstShare >= COLLAPSE_ONE_SECOND_RATIO) {
       // Dropping the text context is what stops the collapse, at the price of whisper's sentence punctuation.
-      raw = await decode(["-mc", "0"], 0.9, 0.99);
-      if (isCollapsed(raw.transcription ?? [])) {
-        throw new Error(
-          "whisper produced a degenerate transcript (repeated one-second segments). Try another model in Settings.",
-        );
-      }
+      const retry = await decode(["-mc", "0"], 0.9, 0.99);
+      const retryShare = oneSecondShare(retry.transcription ?? []);
+      suspect = retryShare >= COLLAPSE_ONE_SECOND_RATIO;
+      if (!suspect || retryShare < firstShare) raw = retry;
     }
     const language = raw.result?.language ?? opts.language;
     const noSpaces = NO_SPACE_LANGUAGES[language] === true;
@@ -477,7 +485,7 @@ async function decodeChunk(
       return [{ start, end, text: entry.text, words: [] }];
     });
     segments.sort((a, b) => a.start - b.start);
-    return { language, words: placed.flat(), notes, segments };
+    return { language, words: placed.flat(), notes, segments, suspect };
   } finally {
     await rm(jsonPath, { force: true });
   }
@@ -488,6 +496,7 @@ interface ChunkCacheFile {
   language: string;
   words: Word[];
   notes: ChunkNote[];
+  suspect?: boolean;
 }
 
 async function readChunkCache(path: string, key: string): Promise<ChunkCacheFile | null> {
@@ -513,7 +522,7 @@ async function transcribeChunked(
   layout: WavLayout,
   onProgress: (progress: number, message?: string) => void,
   signal?: AbortSignal,
-): Promise<Transcript> {
+): Promise<{ transcript: Transcript; suspectRanges: string[] }> {
   const total = wavSeconds(layout);
   const modelPath = whisperModelFile(model).path;
   const chunks = await planChunks(wavPath, layout);
@@ -525,6 +534,8 @@ async function transcribeChunked(
   const words: Word[] = [];
   const notes: ChunkNote[] = [];
   let language = opts.language;
+  /** `0:38:39-0:48:10` for every chunk whose decode stayed suspect. */
+  const suspectRanges: string[] = [];
   let finished = 0;
   /** Only chunks actually decoded count towards the ETA rate; resumed chunks are instant. */
   let decodedSeconds = 0;
@@ -562,6 +573,7 @@ async function transcribeChunked(
       language = cached.language;
       words.push(...cached.words);
       notes.push(...cached.notes);
+      if (cached.suspect) suspectRanges.push(`${fmtTime(chunk.start)}-${fmtTime(chunk.end)}`);
     } else {
       const chunkWav = join(cacheDir, `${name}.wav`);
       const wavArgs = [
@@ -604,10 +616,17 @@ async function transcribeChunked(
         .filter((note) => note.start >= chunk.start);
       await Bun.write(
         cachePath,
-        JSON.stringify({ key, language, words: shiftedWords, notes: shiftedNotes } satisfies ChunkCacheFile),
+        JSON.stringify({
+          key,
+          language,
+          words: shiftedWords,
+          notes: shiftedNotes,
+          suspect: decoded.suspect,
+        } satisfies ChunkCacheFile),
       );
       words.push(...shiftedWords);
       notes.push(...shiftedNotes);
+      if (decoded.suspect) suspectRanges.push(`${fmtTime(chunk.start)}-${fmtTime(chunk.end)}`);
       await rm(chunkWav, { force: true });
     }
     emit(1);
@@ -633,15 +652,19 @@ async function transcribeChunked(
 
   await rm(cacheDir, { recursive: true, force: true });
   if (lastProgress < 1) onProgress(1);
-  return { language, model: basename(modelPath), segments };
+  return { transcript: { language, model: basename(modelPath), segments }, suspectRanges };
 }
 
+/**
+ * `warnings` names audio whose decode looked collapsed on both attempts; its captions were kept but may be wrong,
+ * so the pipeline surfaces them instead of failing hours of transcription.
+ */
 export async function transcribe(
   wavPath: string,
   opts: { language: string; duration: number },
   onProgress: (progress: number, message?: string) => void,
   signal?: AbortSignal,
-): Promise<Transcript> {
+): Promise<{ transcript: Transcript; warnings: string[] }> {
   const model = getSettings().values.whisperModel;
   const modelPath = whisperModelFile(model).path;
   if (!(await Bun.file(modelPath).exists())) {
@@ -666,7 +689,14 @@ export async function transcribe(
       });
     }
     onProgress(1);
-    return { language: decoded.language, model: basename(modelPath), segments: decoded.segments };
+    return {
+      transcript: { language: decoded.language, model: basename(modelPath), segments: decoded.segments },
+      warnings: decoded.suspect ? [`${SUSPECT_WARNING} the whole audio.`] : [],
+    };
   }
-  return transcribeChunked(wavPath, opts, model, layout, onProgress, signal);
+  const { transcript, suspectRanges } = await transcribeChunked(wavPath, opts, model, layout, onProgress, signal);
+  return {
+    transcript,
+    warnings: suspectRanges.length > 0 ? [`${SUSPECT_WARNING} ${suspectRanges.join(", ")}.`] : [],
+  };
 }

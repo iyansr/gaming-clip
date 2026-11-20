@@ -1108,7 +1108,7 @@ const STAGES: Record<StageId, (ctx: StageContext) => Promise<StageResult>> = {
     }
     report(0, "Extracting audio");
     await extractAudio(paths.source, paths.audio, signal);
-    const transcript = await transcribe(
+    const { transcript, warnings } = await transcribe(
       paths.audio,
       { language: project.options.language, duration: source.duration },
       (progress, message) => report(0.03 + 0.92 * progress, message ?? "Transcribing"),
@@ -1122,7 +1122,11 @@ const STAGES: Record<StageId, (ctx: StageContext) => Promise<StageResult>> = {
     return {
       message: `${words} words, language ${transcript.language}`,
       commit(p) {
-        replaceWarnings(p, [WARNING_PREFIX.transcribe, WARNING_PREFIX.render], []);
+        replaceWarnings(
+          p,
+          [WARNING_PREFIX.transcribe, WARNING_PREFIX.render],
+          warnings.map((warning) => WARNING_PREFIX.transcribe + warning),
+        );
       },
     };
   },
