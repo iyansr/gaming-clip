@@ -5,10 +5,12 @@ import {
   frameTransformExpr,
   overlayAnimExpr,
   overlayStateAt,
+  overlappingBeats,
+  overlappingSlowmos,
   overlappingZooms,
   relativeItems,
 } from "../src/shared/effects";
-import type { OverlayItem, TimelineItem } from "../src/shared/types";
+import type { Beat, OverlayItem, TimelineItem } from "../src/shared/types";
 
 /** Evaluates the subset of the ffmpeg expression language the builders emit, so preview and render can be compared. */
 function ffEval(expr: string, t: number): number {
@@ -94,4 +96,62 @@ test("overlappingZooms finds touching-inside pairs only", () => {
   expect(overlappingZooms(items)).toBeNull();
   const clash = [...items, { ...items[0]!, id: "z3", start: 2, end: 3.1 } as TimelineItem];
   expect(overlappingZooms(clash)?.map((z) => z.id)).toEqual(["z1", "z3"]);
+});
+
+describe("slow zoom (push-in)", () => {
+  const slow: TimelineItem[] = [
+    { id: "zs", kind: "zoom", start: 1, end: 5, scale: 1.8, x: 0.4, y: 0.3, ease: "slow" },
+    { id: "s2", kind: "shake", start: 2, end: 3, intensity: 0.5 },
+  ];
+
+  test("preview and render agree", () => {
+    const expr = frameTransformExpr(slow, size)!;
+    for (let t = 0; t < 6; t += 0.0171) {
+      const js = frameTransformAt(slow, t, size);
+      expect(ffEval(expr.scale, t)).toBeCloseTo(js.scale, 6);
+      expect(ffEval(expr.x, t)).toBeCloseTo(js.ox, 3);
+      expect(ffEval(expr.y, t)).toBeCloseTo(js.oy, 3);
+    }
+  });
+
+  test("it eases from 1x at the start to the full scale at the end, over the whole item", () => {
+    const only = [slow[0]!];
+    const at = (t: number) => frameTransformAt(only, t, size).scale;
+    expect(at(0.99)).toBe(1);
+    expect(at(1)).toBeCloseTo(1, 6);
+    // Smoothstep: half way is half the push.
+    expect(at(3)).toBeCloseTo(1 + 0.8 * 0.5, 6);
+    expect(at(4.99)).toBeGreaterThan(1.79);
+    expect(at(5)).toBe(1);
+    // Rises monotonically.
+    let last = 1;
+    for (let t = 1; t < 5; t += 0.05) {
+      const scale = at(t);
+      expect(scale).toBeGreaterThanOrEqual(last - 1e-9);
+      last = scale;
+    }
+  });
+});
+
+test("overlappingSlowmos and overlappingBeats", () => {
+  const slowmo = (id: string, start: number, end: number): TimelineItem => ({
+    id,
+    kind: "slowmo",
+    start,
+    end,
+    rate: 0.5,
+  });
+  expect(overlappingSlowmos([slowmo("a", 1, 2), slowmo("b", 2, 3)])).toBeNull();
+  expect(overlappingSlowmos([slowmo("a", 1, 2.5), slowmo("b", 2, 3)])?.map((s) => s.id)).toEqual(["a", "b"]);
+  const beat = (id: string, start: number, end: number): Beat => ({
+    id,
+    start,
+    end,
+    role: "build",
+    feeling: "calm",
+    treatment: "none",
+  });
+  // Play order is the array order; overlap is judged by time.
+  expect(overlappingBeats([beat("b1", 10, 12), beat("b2", 0, 10)])).toBeNull();
+  expect(overlappingBeats([beat("b1", 10, 12), beat("b2", 0, 11)])?.map((b) => b.id)).toEqual(["b2", "b1"]);
 });

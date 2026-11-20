@@ -10,6 +10,7 @@ import {
   listLibrary,
   removeLibraryItem,
   renameLibraryItem,
+  setLibraryMood,
 } from "../src/core/library";
 import { addClip, patchClip } from "../src/core/pipeline";
 import { ConflictError, createProject, updateProject, ValidationError } from "../src/core/store";
@@ -155,5 +156,65 @@ describe("library uploads", () => {
     await patchClip(projectId, clipId, { timeline: { items: [], teaser: null } });
     await removeLibraryItem(sound.file);
     expect(await getLibraryItem(sound.file)).toBeNull();
+  });
+});
+
+describe("music moods", () => {
+  /** Same tone, `seconds` long. */
+  function longWav(seconds: number): Uint8Array {
+    const rate = 8000;
+    const bytes = new Uint8Array(44 + seconds * rate * 2);
+    bytes.set(wav().subarray(0, 44));
+    const view = new DataView(bytes.buffer);
+    view.setUint32(4, 36 + seconds * rate * 2, true);
+    view.setUint32(40, seconds * rate * 2, true);
+    return bytes;
+  }
+
+  test("a sound uploaded with a mood keeps it; one without has none", async () => {
+    const music = await addLibraryItem(wav(), "audio/wav", "sneaky bed", "sneaky");
+    expect(music.mood).toBe("sneaky");
+    expect((await getLibraryItem(music.file))?.mood).toBe("sneaky");
+    const plain = await addLibraryItem(wav(), "audio/wav", "boom");
+    expect("mood" in plain).toBe(false);
+    expect(plain.duration).not.toBeNull();
+  });
+
+  test("a bad mood, or a mood on a sticker, is rejected", async () => {
+    expect(addLibraryItem(wav(), "audio/wav", "x", "jazzy")).rejects.toThrow("mood must be one of");
+    expect(addLibraryItem(png(), "image/png", "x", "sad")).rejects.toThrow("Only a sound can have a mood");
+  });
+
+  test("music may be longer than a plain sound; a plain sound may not", async () => {
+    expect(addLibraryItem(longWav(40), "audio/wav", "long")).rejects.toThrow("the maximum is 30s");
+    const bed = await addLibraryItem(longWav(40), "audio/wav", "long bed", "calm");
+    expect(bed.duration).toBeGreaterThan(39);
+  });
+
+  test("setLibraryMood sets, changes and clears the mood, and only on sounds", async () => {
+    const item = await addLibraryItem(wav(), "audio/wav", "later");
+    expect((await setLibraryMood(item.file, "chase")).mood).toBe("chase");
+    expect((await getLibraryItem(item.file))?.mood).toBe("chase");
+    const cleared = await setLibraryMood(item.file, null);
+    expect("mood" in cleared).toBe(false);
+    expect("mood" in (await getLibraryItem(item.file))!).toBe(false);
+    expect(setLibraryMood(item.file, "jazzy")).rejects.toThrow("mood must be one of");
+    const sticker = await addLibraryItem(png(), "image/png", "s");
+    expect(setLibraryMood(sticker.file, "sad")).rejects.toThrow("Only a sound can have a mood");
+  });
+
+  test("a music item in a timeline blocks deleting its sound", async () => {
+    const created = await createProject("https://example.com/watch?v=mood");
+    await updateProject(created.id, (p) => {
+      p.source = source;
+    });
+    const bed = await addLibraryItem(wav(), "audio/wav", "used bed", "epic");
+    const project = await addClip(created.id, 10, 40, "Clip");
+    const timeline = {
+      items: [{ id: "m", kind: "music" as const, start: 12, end: 20, file: bed.file, volume: 1 }],
+      teaser: null,
+    };
+    await patchClip(created.id, project.clips[0]!.id, { timeline });
+    expect(removeLibraryItem(bed.file)).rejects.toThrow(ConflictError);
   });
 });

@@ -10,9 +10,11 @@ import {
   MAX_PROMPT_CHARS,
   MAX_RENDER_JOBS,
   MODEL_NAME_PATTERN,
+  SPEAKER_ENGINES,
+  type SpeakerEngine,
 } from "../shared/settings";
 import { WORKSPACE_DIR, whisperModelFile } from "./config";
-import { DEFAULT_HIGHLIGHT_GUIDANCE, DEFAULT_SOCIAL_GUIDANCE } from "./prompts";
+import { DEFAULT_HIGHLIGHT_GUIDANCE, DEFAULT_PLAN_GUIDANCE, DEFAULT_SOCIAL_GUIDANCE } from "./prompts";
 import { ConflictError, ValidationError } from "./store";
 
 /**
@@ -96,6 +98,16 @@ export const SETTING_FIELDS = [
   "advEvents",
   "advQualityChecks",
   "advLoudnessTarget",
+  "advSpeakers",
+  "advStoryPlan",
+  "advReview",
+  "advRules",
+  "elevenLabsApiKey",
+  "planPrompt",
+  "planModel",
+  "reviewModel",
+  "planEffort",
+  "reviewEffort",
 ] as const;
 export type SettingField = (typeof SETTING_FIELDS)[number];
 
@@ -127,6 +139,23 @@ export interface SettingValues {
   advQualityChecks: boolean;
   /** Integrated loudness the quality checks expect, in LUFS. */
   advLoudnessTarget: number;
+  /** Advanced: label who said each word. "local" = sherpa-onnx diarizer, "elevenlabs" = hosted transcript with speakers. */
+  advSpeakers: SpeakerEngine;
+  /** Advanced: plan the edit as story beats (reordering, treatments) before it renders. Needs the AI. */
+  advStoryPlan: boolean;
+  /** Advanced: critics and a judge review each render and send faults back to the planner. Needs the AI. */
+  advReview: boolean;
+  /** Advanced: notes the planner and critics always read (`clip rule add` appends here). */
+  advRules: string;
+  /** ElevenLabs key for hosted transcription with speakers; never returned by the API. */
+  elevenLabsApiKey: string;
+  /** Editable guidance of the story planner; "" = the built-in default. */
+  planPrompt: string;
+  /** Model overrides and thinking levels of the story planner and the review critics; "" / "auto" = defaults. */
+  planModel: string;
+  reviewModel: string;
+  planEffort: LlmEffort;
+  reviewEffort: LlmEffort;
 }
 
 export type SettingSource = "env" | "settings" | "default";
@@ -158,6 +187,16 @@ const DEFAULTS: SettingValues = {
   advEvents: false,
   advQualityChecks: false,
   advLoudnessTarget: DEFAULT_LOUDNESS_TARGET,
+  advSpeakers: "off",
+  advStoryPlan: false,
+  advReview: false,
+  advRules: "",
+  elevenLabsApiKey: "",
+  planPrompt: "",
+  planModel: "",
+  reviewModel: "",
+  planEffort: "auto",
+  reviewEffort: "auto",
 };
 
 export const settingsPath = () => join(WORKSPACE_DIR, "settings.json");
@@ -219,9 +258,10 @@ function parseField(field: SettingField, value: unknown): SettingValues[SettingF
     case "llmBaseUrl":
       return baseUrl(value);
     case "llmApiKey":
-      if (typeof value !== "string") throw new ValidationError("llmApiKey must be a string");
+    case "elevenLabsApiKey":
+      if (typeof value !== "string") throw new ValidationError(`${field} must be a string`);
       if (value.length > 500 || /[\r\n]/.test(value))
-        throw new ValidationError("llmApiKey must be a single line of at most 500 characters");
+        throw new ValidationError(`${field} must be a single line of at most 500 characters`);
       return value.trim();
     case "whisperModel": {
       if (typeof value !== "string" || !WHISPER_MODELS.some((model) => model.name === value)) {
@@ -237,11 +277,15 @@ function parseField(field: SettingField, value: unknown): SettingValues[SettingF
       }
       return value;
     case "highlightPrompt":
+    case "planPrompt":
+    case "advRules":
     case "socialPrompt":
       return text(value, field, MAX_PROMPT_CHARS);
     case "highlightModel":
     case "autoeditModel":
-    case "socialModel": {
+    case "socialModel":
+    case "planModel":
+    case "reviewModel": {
       const name = text(value, field);
       if (name !== "" && !MODEL_NAME_PATTERN.test(name)) {
         throw new ValidationError(
@@ -252,6 +296,8 @@ function parseField(field: SettingField, value: unknown): SettingValues[SettingF
     }
     case "highlightEffort":
     case "autoeditEffort":
+    case "planEffort":
+    case "reviewEffort":
       if (!isEffort(value)) throw new ValidationError(`${field} must be one of ${LLM_EFFORTS.join(", ")}`);
       return value;
     case "renderJobs":
@@ -262,6 +308,15 @@ function parseField(field: SettingField, value: unknown): SettingValues[SettingF
     case "advancedMode":
     case "advEvents":
     case "advQualityChecks":
+      if (typeof value !== "boolean") throw new ValidationError(`${field} must be true or false`);
+      return value;
+    case "advSpeakers":
+      if (typeof value !== "string" || !(SPEAKER_ENGINES as readonly string[]).includes(value)) {
+        throw new ValidationError(`advSpeakers must be one of ${SPEAKER_ENGINES.join(", ")}`);
+      }
+      return value;
+    case "advStoryPlan":
+    case "advReview":
       if (typeof value !== "boolean") throw new ValidationError(`${field} must be true or false`);
       return value;
     case "advLoudnessTarget":
@@ -337,6 +392,8 @@ function lockingEnv(field: SettingField): string | null {
       return envText("LLM_BASE_URL") ? "LLM_BASE_URL" : null;
     case "llmApiKey":
       return envText("LLM_API_KEY") ? "LLM_API_KEY" : null;
+    case "elevenLabsApiKey":
+      return envText("ELEVENLABS_API_KEY") ? "ELEVENLABS_API_KEY" : null;
     case "whisperModel":
       return envText("WHISPER_MODEL") ? "WHISPER_MODEL" : null;
     case "renderJobs":
@@ -353,6 +410,15 @@ function lockingEnv(field: SettingField): string | null {
     case "advEvents":
     case "advQualityChecks":
     case "advLoudnessTarget":
+    case "advSpeakers":
+    case "advStoryPlan":
+    case "advReview":
+    case "advRules":
+    case "planPrompt":
+    case "planModel":
+    case "reviewModel":
+    case "planEffort":
+    case "reviewEffort":
       return null;
   }
 }
@@ -367,6 +433,7 @@ function resolve(stored: StoredSettings): EffectiveSettings {
     llmModel: envText("LLM_MODEL"),
     llmBaseUrl: envText("LLM_BASE_URL").replace(/\/+$/, ""),
     llmApiKey: envText("LLM_API_KEY"),
+    elevenLabsApiKey: envText("ELEVENLABS_API_KEY"),
     whisperModel: envText("WHISPER_MODEL"),
     renderJobs: Math.floor(Number(envText("GCLIP_RENDER_JOBS"))),
   };
@@ -391,7 +458,7 @@ export function getSettings(): EffectiveSettings {
   return resolve(readStored());
 }
 
-export type LlmTask = "highlights" | "autoedit" | "social";
+export type LlmTask = "highlights" | "autoedit" | "social" | "plan" | "review";
 
 export interface LlmConfig {
   mode: AiMode;
@@ -411,6 +478,8 @@ const TASK_FIELDS = {
   highlights: { model: "highlightModel", effort: "highlightEffort" },
   autoedit: { model: "autoeditModel", effort: "autoeditEffort" },
   social: { model: "socialModel", effort: null },
+  plan: { model: "planModel", effort: "planEffort" },
+  review: { model: "reviewModel", effort: "reviewEffort" },
 } as const satisfies Record<LlmTask, { model: SettingField; effort: SettingField | null }>;
 
 /**
@@ -468,11 +537,14 @@ export function llmConfigured(): boolean {
   return getSettings().values.aiMode !== "off";
 }
 
-export type AdvancedFeature = "events" | "qualityChecks";
+export type AdvancedFeature = "events" | "qualityChecks" | "speakers" | "storyPlan" | "review";
 
 const ADVANCED_FIELDS = {
   events: "advEvents",
   qualityChecks: "advQualityChecks",
+  speakers: "advSpeakers",
+  storyPlan: "advStoryPlan",
+  review: "advReview",
 } as const satisfies Record<AdvancedFeature, SettingField>;
 
 /**
@@ -481,8 +553,34 @@ const ADVANCED_FIELDS = {
  */
 export function advancedOn(feature: AdvancedFeature, force = false): boolean {
   const { values } = getSettings();
-  if (!(values.advancedMode || force) || !values[ADVANCED_FIELDS[feature]]) return false;
-  return feature !== "events" || values.aiMode !== "off";
+  if (!(values.advancedMode || force)) return false;
+  if (feature === "speakers") {
+    return values.advSpeakers === "local" || (values.advSpeakers === "elevenlabs" && values.elevenLabsApiKey !== "");
+  }
+  if (!values[ADVANCED_FIELDS[feature]]) return false;
+  // Features that only feed or call the AI need an AI mode.
+  return feature === "qualityChecks" || values.aiMode !== "off";
+}
+
+/** Which diarizer the speakers feature uses; "off" whenever `advancedOn("speakers", force)` is false. */
+export function advancedSpeakers(force = false): SpeakerEngine {
+  return advancedOn("speakers", force) ? getSettings().values.advSpeakers : "off";
+}
+
+/** The rules text (`advRules`) for the planner and critic prompts; "" without Advanced mode. */
+export function advancedRules(force = false): string {
+  const { values } = getSettings();
+  return values.advancedMode || force ? values.advRules : "";
+}
+
+/** ElevenLabs key for the hosted speakers engine; "" when unset. */
+export function elevenLabsKey(): string {
+  return getSettings().values.elevenLabsApiKey;
+}
+
+/** The planner's guidance: the saved text, or the built-in default. */
+export function planGuidance(): string {
+  return getSettings().values.planPrompt || DEFAULT_PLAN_GUIDANCE;
 }
 
 /** Loudness target of the quality checks, in LUFS. A value, not a gate: callers check `advancedOn("qualityChecks")` first. */
@@ -547,25 +645,31 @@ export async function updateSettings(patch: Record<string, unknown>): Promise<vo
 }
 
 export interface PublicSettings {
-  values: Omit<SettingValues, "llmApiKey">;
-  /** The API key is never returned. */
+  values: Omit<SettingValues, "llmApiKey" | "elevenLabsApiKey">;
+  /** The API keys are never returned. */
   llmApiKeySet: boolean;
+  elevenLabsApiKeySet: boolean;
   sources: Record<SettingField, SettingSource>;
   envVars: Partial<Record<SettingField, string>>;
   /** Built-in guidance texts: what an empty prompt value stands for. */
-  defaults: { highlightPrompt: string; socialPrompt: string };
+  defaults: { highlightPrompt: string; socialPrompt: string; planPrompt: string };
   aiCommandPresets: { id: AiCommandPreset; label: string; command: string; found: boolean }[];
 }
 
 export function publicSettings(): PublicSettings {
   const { values, sources, envVars } = getSettings();
-  const { llmApiKey, ...rest } = values;
+  const { llmApiKey, elevenLabsApiKey, ...rest } = values;
   return {
     values: rest,
     llmApiKeySet: llmApiKey !== "",
+    elevenLabsApiKeySet: elevenLabsApiKey !== "",
     sources,
     envVars,
-    defaults: { highlightPrompt: DEFAULT_HIGHLIGHT_GUIDANCE, socialPrompt: DEFAULT_SOCIAL_GUIDANCE },
+    defaults: {
+      highlightPrompt: DEFAULT_HIGHLIGHT_GUIDANCE,
+      socialPrompt: DEFAULT_SOCIAL_GUIDANCE,
+      planPrompt: DEFAULT_PLAN_GUIDANCE,
+    },
     aiCommandPresets: (Object.keys(AI_COMMAND_PRESETS) as AiCommandPreset[]).map((id) => ({
       id,
       label: AI_COMMAND_PRESETS[id].label,

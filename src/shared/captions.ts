@@ -55,6 +55,14 @@ export interface CaptionStyle {
     /** Rounded box behind the word (px at 1080). */
     box: { color: string; radius: number; padX: number; padY: number } | null;
   } | null;
+  /** How words of another voice (`speaker: "other"`) are drawn: same geometry, second colour. */
+  other: {
+    base: WordPaint;
+    /** Highlight of the spoken word; ignored when the style has no `active`. */
+    active: WordPaint;
+    /** Box behind the spoken word; ignored when the style has no `active.box`. */
+    boxColor: string | null;
+  };
   /** Opacity of the words that are not the active one. */
   dimAlpha: number;
   /** Rotation of the whole block, degrees. */
@@ -85,6 +93,11 @@ export const CAPTION_STYLES: CaptionStyle[] = [
       rest: 1.04,
       box: null,
     },
+    other: {
+      base: { fill: "#8fe3ff", stroke: "#000000", shadow: "rgba(0,0,0,0.55)" },
+      active: { fill: "#2bb8ff", stroke: "#000000", shadow: "rgba(0,0,0,0.55)" },
+      boxColor: null,
+    },
     dimAlpha: 1,
     tilt: 0,
     enter: { dur: 0.1, scale: 0.9 },
@@ -107,6 +120,11 @@ export const CAPTION_STYLES: CaptionStyle[] = [
       pop: 1.14,
       rest: 1.04,
       box: null,
+    },
+    other: {
+      base: { fill: "#fff0fb", stroke: "#ff3df0", shadow: "#ff3df0" },
+      active: { fill: "#ffe0fb", stroke: "#ff7af6", shadow: "#ff7af6" },
+      boxColor: null,
     },
     dimAlpha: 1,
     tilt: 0,
@@ -131,6 +149,11 @@ export const CAPTION_STYLES: CaptionStyle[] = [
       rest: 1.03,
       box: { color: "#ff2e63", radius: 20, padX: 26, padY: 16 },
     },
+    other: {
+      base: { fill: "#bfe0ff", stroke: "#000000", shadow: null },
+      active: { fill: "#ffffff", stroke: null, shadow: null },
+      boxColor: "#2e7bff",
+    },
     dimAlpha: 1,
     tilt: 0,
     enter: { dur: 0.1, scale: 0.92 },
@@ -154,6 +177,11 @@ export const CAPTION_STYLES: CaptionStyle[] = [
       rest: 1.06,
       box: null,
     },
+    other: {
+      base: { fill: "#7cf3ff", stroke: "#1b0f3b", shadow: "#1b0f3b" },
+      active: { fill: "#35e0a1", stroke: "#1b0f3b", shadow: "#1b0f3b" },
+      boxColor: null,
+    },
     dimAlpha: 1,
     tilt: -4,
     enter: { dur: 0.12, scale: 0.8 },
@@ -172,6 +200,11 @@ export const CAPTION_STYLES: CaptionStyle[] = [
     shadow: { blur: 14, offsetX: 0, offsetY: 3, passes: 2 },
     base: { fill: "#ffffff", stroke: null, shadow: "rgba(0,0,0,0.75)" },
     active: null,
+    other: {
+      base: { fill: "#9fe7ff", stroke: null, shadow: "rgba(0,0,0,0.75)" },
+      active: { fill: "#9fe7ff", stroke: null, shadow: "rgba(0,0,0,0.75)" },
+      boxColor: null,
+    },
     dimAlpha: 1,
     tilt: 0,
     enter: { dur: 0.15, scale: 1 },
@@ -194,6 +227,11 @@ export const CAPTION_STYLES: CaptionStyle[] = [
       pop: 1.1,
       rest: 1.04,
       box: null,
+    },
+    other: {
+      base: { fill: "#9fe7ff", stroke: null, shadow: "rgba(0,0,0,0.8)" },
+      active: { fill: "#9fe7ff", stroke: null, shadow: "rgba(0,0,0,0.8)" },
+      boxColor: null,
     },
     dimAlpha: 0.45,
     tilt: 0,
@@ -235,7 +273,10 @@ export function buildCues(words: Word[], clipStart: number, clipEnd: number, sty
   for (const w of words) {
     const text = w.text.trim();
     if (!text || w.end <= clipStart || w.start >= clipEnd) continue;
-    local.push({ text, start: clamp(w.start - clipStart), end: clamp(w.end - clipStart) });
+    const cueWord: Word = { text, start: clamp(w.start - clipStart), end: clamp(w.end - clipStart) };
+    // Only a labelled word carries `speaker`, so unlabelled transcripts yield exactly the cues they always did.
+    if (w.speaker) cueWord.speaker = w.speaker;
+    local.push(cueWord);
   }
   local.sort((a, b) => a.start - b.start);
 
@@ -484,17 +525,18 @@ export function drawCaptions(
       ctx.save();
       ctx.translate(cx, cy);
       ctx.globalAlpha = enter * (isActive ? 1 : style.dimAlpha);
-      let paint = style.base;
+      const other = cue.words[i]!.speaker === "other";
+      let paint = other ? style.other.base : style.base;
       if (isActive && style.active) {
         const s = popScale(style.active, t - cue.words[i]!.start);
         ctx.scale(s, s);
-        paint = style.active.paint;
+        paint = other ? style.other.active : style.active.paint;
         const box = style.active.box;
         if (box) {
           const w = widths[i]! + 2 * box.padX * k;
           const h = capHeight + 2 * box.padY * k;
           const r = Math.min(box.radius * k, h / 2);
-          ctx.fillStyle = box.color;
+          ctx.fillStyle = other && style.other.boxColor ? style.other.boxColor : box.color;
           ctx.beginPath();
           ctx.moveTo(-w / 2 + r, -h / 2);
           ctx.arcTo(w / 2, -h / 2, w / 2, h / 2, r);

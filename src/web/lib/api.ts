@@ -1,3 +1,5 @@
+import type { AccountStatus } from "../../core/accounts";
+import type { RuleResult } from "../../core/rules";
 import type { WhisperModelStatus } from "../../core/whisper-models";
 import { LIBRARY_LIMITS, LIBRARY_TYPES } from "../../shared/library";
 import type {
@@ -6,6 +8,8 @@ import type {
   ClipTimeline,
   LibraryItem,
   LibraryKind,
+  MusicMood,
+  PostPlatform,
   Project,
   ProjectOptions,
   Rect,
@@ -41,6 +45,27 @@ export interface ClipPatch {
 export interface ThumbnailCandidate {
   time: number;
   score: number;
+}
+
+/** The posting platforms, in the order the UI lists them (core/accounts.ts holds the server's copy). */
+export const POST_PLATFORMS: readonly PostPlatform[] = ["youtube", "instagram", "tiktok"];
+export const PLATFORM_LABELS: Record<PostPlatform, string> = {
+  youtube: "YouTube",
+  instagram: "Instagram",
+  tiktok: "TikTok",
+};
+
+/** Posting accounts: status only (never a secret or a token) and the redirect URI to register with each platform. */
+export interface AccountsResponse {
+  accounts: Record<PostPlatform, AccountStatus>;
+  redirectUris: Record<PostPlatform, string>;
+}
+
+/** What the user pastes from a platform's developer console. `configId` is Instagram only. */
+export interface AccountConfig {
+  clientId: string;
+  clientSecret: string;
+  configId?: string;
 }
 
 export class ApiError extends Error {
@@ -120,6 +145,26 @@ export const api = {
   renameLibraryItem: (file: string, name: string) =>
     request<LibraryItem>("PATCH", `/api/library/${encodeURIComponent(file)}`, { name }),
   deleteLibraryItem: (file: string) => request<void>("DELETE", `/api/library/${encodeURIComponent(file)}`),
+  setLibraryMood: (file: string, mood: MusicMood | null) =>
+    request<LibraryItem>("PATCH", `/api/library/${encodeURIComponent(file)}`, { mood }),
+  accounts: () => request<AccountsResponse>("GET", "/api/accounts"),
+  saveAccountConfig: (platform: PostPlatform, config: AccountConfig) =>
+    request<AccountsResponse>("PUT", `/api/accounts/${platform}/config`, config),
+  /** The sign-in page of the platform; the caller opens it in a new tab. */
+  connectAccount: (platform: PostPlatform) => request<{ url: string }>("POST", `/api/accounts/${platform}/connect`, {}),
+  disconnectAccount: (platform: PostPlatform) => request<AccountsResponse>("DELETE", `/api/accounts/${platform}`),
+  /** Advanced story plan: synchronous, answers with the project holding the new timeline. */
+  planClip: (id: string, clipId: string) => request<Project>("POST", `${projectUrl(id)}/clips/${clipId}/plan`, {}),
+  /** Starts the review job (202); the verdict arrives on `clip.review` through the project stream. */
+  reviewClip: (id: string, clipId: string) => request<Project>("POST", `${projectUrl(id)}/clips/${clipId}/review`, {}),
+  /** Stops the running or queued review jobs of the project. */
+  cancelReview: (id: string) => request<Project>("POST", `${projectUrl(id)}/review/cancel`, {}),
+  /** Stops the running uploads of the project. */
+  cancelPost: (id: string) => request<Project>("POST", `${projectUrl(id)}/post/cancel`, {}),
+  /** Starts the upload job (202); progress and result arrive on `clip.posts`. */
+  postClip: (id: string, clipId: string, platform: PostPlatform) =>
+    request<Project>("POST", `${projectUrl(id)}/clips/${clipId}/post`, { platform }),
+  addRule: (complaint: string) => request<RuleResult>("POST", "/api/rules", { complaint }),
   settings: () => request<SettingsResponse>("GET", "/api/settings"),
   patchSettings: (patch: SettingsPatch) => request<SettingsResponse>("PATCH", "/api/settings", patch),
   testAi: () => request<{ ok: boolean; ms: number; error?: string }>("POST", "/api/settings/test-ai", {}),

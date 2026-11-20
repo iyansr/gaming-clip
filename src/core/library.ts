@@ -2,8 +2,8 @@ import { readFileSync } from "node:fs";
 import { mkdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 
-import { LIBRARY_LIMITS, LIBRARY_TYPES } from "../shared/library";
-import type { Clip, LibraryItem, LibraryKind } from "../shared/types";
+import { LIBRARY_LIMITS, LIBRARY_TYPES, parseMood } from "../shared/library";
+import { MUSIC_MOODS, type Clip, type LibraryItem, type LibraryKind } from "../shared/types";
 import { BIN, LIBRARY_DIR } from "./config";
 import { run } from "./exec";
 import { ConflictError, listProjects, NotFoundError, PayloadTooLargeError, ValidationError } from "./store";
@@ -88,10 +88,11 @@ async function probe(path: string): Promise<ProbeResult> {
   }
 }
 
-/** Duration, width and height of the uploaded file; enforced against LIBRARY_LIMITS. */
+/** Duration, width and height of the uploaded file; enforced against LIBRARY_LIMITS (the music caps for a sound with a mood). */
 async function probeUpload(
   path: string,
   kind: LibraryKind,
+  music: boolean,
 ): Promise<Pick<LibraryItem, "duration" | "width" | "height">> {
   const json = await probe(path);
   const streams = json.streams ?? [];
@@ -102,7 +103,7 @@ async function probeUpload(
   }
   const seconds = Number(json.format?.duration);
   if (!Number.isFinite(seconds) || seconds <= 0) throw new ValidationError(`The ${kind} has no readable duration`);
-  const limit = LIBRARY_LIMITS.duration[kind];
+  const limit = music ? LIBRARY_LIMITS.music.duration : LIBRARY_LIMITS.duration[kind];
   if (seconds > limit + EPSILON) {
     throw new ValidationError(`The ${kind} is ${seconds.toFixed(1)}s long; the maximum is ${limit}s`);
   }
@@ -137,17 +138,24 @@ function parseIndex(text: string): LibraryItem[] {
     return [];
   }
   if (!Array.isArray(raw)) return [];
-  return raw.filter((item): item is LibraryItem => {
-    if (typeof item !== "object" || item === null) return false;
-    const entry = item as Partial<LibraryItem>;
-    return (
-      typeof entry.file === "string" &&
-      FILE_PATTERN.test(entry.file) &&
-      (entry.kind === "sound" || entry.kind === "sticker" || entry.kind === "video") &&
-      typeof entry.name === "string" &&
-      typeof entry.addedAt === "string"
-    );
-  });
+  return raw
+    .filter((item): item is LibraryItem => {
+      if (typeof item !== "object" || item === null) return false;
+      const entry = item as Partial<LibraryItem>;
+      return (
+        typeof entry.file === "string" &&
+        FILE_PATTERN.test(entry.file) &&
+        (entry.kind === "sound" || entry.kind === "sticker" || entry.kind === "video") &&
+        typeof entry.name === "string" &&
+        typeof entry.addedAt === "string"
+      );
+    })
+    .map((item) => {
+      // An unknown mood is dropped; only sounds carry one.
+      const mood = item.kind === "sound" ? parseMood(item.mood) : null;
+      const { mood: _stored, ...rest } = item;
+      return mood ? { ...rest, mood } : rest;
+    });
 }
 
 async function readIndex(): Promise<LibraryItem[]> {
@@ -218,14 +226,25 @@ async function requireItem(file: string): Promise<LibraryItem> {
 
 /**
  * Validates and stores an upload under a random name, then adds it to the index. `name` is the user-facing
- * label; an empty one becomes a generic kind name. Returns the stored item.
+ * label; an empty one becomes a generic kind name. `mood` marks a sound as a music bed (one of MUSIC_MOODS); music
+ * may be longer and bigger than a plain sound, so callers that cap the body size first must use `LIBRARY_LIMITS.music`
+ * when they pass a mood. Returns the stored item.
  */
-export async function addLibraryItem(bytes: Uint8Array, contentType: string, name: string): Promise<LibraryItem> {
+export async function addLibraryItem(
+  bytes: Uint8Array,
+  contentType: string,
+  name: string,
+  moodInput?: unknown,
+): Promise<LibraryItem> {
   const type = contentType.split(";")[0]!.trim().toLowerCase();
   const entry = LIBRARY_TYPES[type];
   if (!entry) throw new ValidationError(`Content-Type must be one of ${Object.keys(LIBRARY_TYPES).join(", ")}`);
+  const wantsMood = moodInput !== undefined && moodInput !== null && moodInput !== "";
+  const mood = wantsMood ? parseMood(moodInput) : null;
+  if (wantsMood && mood === null) throw new ValidationError(`mood must be one of ${MUSIC_MOODS.join(", ")}`);
+  if (mood && entry.kind !== "sound") throw new ValidationError("Only a sound can have a mood");
   if (bytes.length === 0) throw new ValidationError("The upload is empty");
-  const limit = LIBRARY_LIMITS.bytes[entry.kind];
+  const limit = mood ? LIBRARY_LIMITS.music.bytes : LIBRARY_LIMITS.bytes[entry.kind];
   if (bytes.length > limit) {
     throw new PayloadTooLargeError(`The upload is larger than ${Math.round(limit / 1024 / 1024)} MB`);
   }
@@ -240,9 +259,16 @@ export async function addLibraryItem(bytes: Uint8Array, contentType: string, nam
   const partial = join(LIBRARY_DIR, `.${file}.partial`);
   try {
     await Bun.write(partial, bytes);
-    const media = await probeUpload(partial, entry.kind);
+    const media = await probeUpload(partial, entry.kind, mood !== null);
     await rename(partial, join(LIBRARY_DIR, file));
-    const item: LibraryItem = { file, kind: entry.kind, name: label, ...media, addedAt: new Date().toISOString() };
+    const item: LibraryItem = {
+      file,
+      kind: entry.kind,
+      name: label,
+      ...media,
+      ...(mood ? { mood } : {}),
+      addedAt: new Date().toISOString(),
+    };
     try {
       await serialized(async () => {
         await writeIndex([item, ...(await readIndex())]);
@@ -257,6 +283,25 @@ export async function addLibraryItem(bytes: Uint8Array, contentType: string, nam
     await rm(partial, { force: true });
     throw error;
   }
+}
+
+/** Sets or clears (null) the music mood of a sound; the story plan picks music beds by it. */
+export async function setLibraryMood(file: string, mood: unknown): Promise<LibraryItem> {
+  const item = await requireItem(file);
+  if (item.kind !== "sound") throw new ValidationError("Only a sound can have a mood");
+  const next = mood === null ? null : parseMood(mood);
+  if (mood !== null && next === null)
+    throw new ValidationError(`mood must be one of ${MUSIC_MOODS.join(", ")} or null`);
+  if (next && (item.duration ?? 0) > LIBRARY_LIMITS.music.duration + EPSILON) {
+    throw new ValidationError(`The sound is longer than the ${LIBRARY_LIMITS.music.duration}s a music bed may have`);
+  }
+  const { mood: _old, ...rest } = item;
+  const updated: LibraryItem = next ? { ...rest, mood: next } : rest;
+  await serialized(async () => {
+    const items = await readIndex();
+    await writeIndex(items.map((candidate) => (candidate.file === file ? updated : candidate)));
+  });
+  return updated;
 }
 
 export async function renameLibraryItem(file: string, name: string): Promise<LibraryItem> {
@@ -275,7 +320,7 @@ function clipUsesLibraryFile(clip: Clip, file: string): boolean {
   if (clip.settings.intro === file || clip.settings.outro === file) return true;
   return clip.timeline.items.some(
     (item) =>
-      (item.kind === "sound" && item.file === file) ||
+      ((item.kind === "sound" || item.kind === "music") && item.file === file) ||
       (item.kind === "overlay" && item.element.kind === "image" && item.element.file === file),
   );
 }

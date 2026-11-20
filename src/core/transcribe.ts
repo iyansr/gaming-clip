@@ -77,7 +77,7 @@ const DTW_PRESETS = [
 ];
 
 /** Languages written without word-separating spaces; one whisper token is one word there. */
-const NO_SPACE_LANGUAGES: Record<string, true> = {
+export const NO_SPACE_LANGUAGES: Record<string, true> = {
   ja: true,
   zh: true,
   yue: true,
@@ -217,7 +217,7 @@ function placeWords(timed: TimedWord[][], rms: number[]): Word[][] {
 }
 
 /** Force the Word invariants whisper does not guarantee: sorted, start < end, >= 50 ms long, inside [0, duration]. */
-function fitToTimeline(words: Word[], duration: number): void {
+export function fitToTimeline(words: Word[], duration: number): void {
   const latestStart = Math.max(0, duration - MIN_WORD_SECONDS);
   let previousStart = 0;
   for (const word of words) {
@@ -229,7 +229,7 @@ function fitToTimeline(words: Word[], duration: number): void {
 }
 
 /** One Segment per sentence: cut after every word that ends in sentence punctuation. */
-function sentenceSegments(words: Word[], noSpaces: boolean): Segment[] {
+export function sentenceSegments(words: Word[], noSpaces: boolean): Segment[] {
   const segments: Segment[] = [];
   let sentence: Word[] = [];
   const flush = () => {

@@ -5,7 +5,7 @@
  *
  * Times here are CLIP-RELATIVE seconds (0 = clip start). Convert source-time items with `relativeItems` first.
  */
-import type { OverlayItem, ShakeItem, TimelineItem, ZoomItem } from "./types";
+import type { Beat, OverlayItem, ShakeItem, SlowmoItem, TimelineItem, ZoomItem } from "./types";
 
 export const ZOOM_LIMITS = { min: 1.05, max: 3 } as const;
 /** Ramp lengths in seconds, per ease: in, out. Clamped to half the item when the item is short. */
@@ -23,8 +23,14 @@ const OVERLAY_SHAKE = { px: 12, hz: 9 } as const;
 const SLIDE = { dur: 0.25, px: 1200 } as const;
 /** Shortest and longest timeline item, seconds. */
 export const ITEM_LIMITS = { min: 0.1, max: 60 } as const;
+/** A music bed may cover a whole clip (the clip maximum), unlike other items. */
+export const MUSIC_ITEM_MAX = 180;
 export const MAX_TIMELINE_ITEMS = 80;
 export const TEASER_LIMITS = { min: 0.5, max: 4 } as const;
+/** Playback speed of a slowmo item. */
+export const SLOWMO_RATE = { min: 0.25, max: 0.9 } as const;
+/** Story beats: shortest beat (seconds) and most beats in one timeline. */
+export const BEAT_LIMITS = { min: 0.3, max: 12 } as const;
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const smooth = (u: number) => u * u * (3 - 2 * u);
@@ -79,10 +85,24 @@ export interface FrameTransform {
   oy: number;
 }
 
-const zoomEnvAt = (z: ZoomItem, t: number) =>
-  envelopeAt(t, z.start, z.end, ZOOM_RAMPS[z.ease].in, ZOOM_RAMPS[z.ease].out, z.ease === "smooth");
-const zoomEnvExpr = (z: ZoomItem) =>
-  envelopeExpr(z.start, z.end, ZOOM_RAMPS[z.ease].in, ZOOM_RAMPS[z.ease].out, z.ease === "smooth");
+/**
+ * Envelope of a zoom item. punch and smooth ramp in and out; slow is a push-in: one smoothstep from 1x to the full
+ * scale over the whole item, ending on the cut (the next beat starts at 1x again).
+ */
+const zoomEnvAt = (z: ZoomItem, t: number) => {
+  if (z.ease === "slow") {
+    if (t < z.start || t >= z.end) return 0;
+    return smooth(clamp((t - z.start) / (z.end - z.start), 0, 1));
+  }
+  return envelopeAt(t, z.start, z.end, ZOOM_RAMPS[z.ease].in, ZOOM_RAMPS[z.ease].out, z.ease === "smooth");
+};
+const zoomEnvExpr = (z: ZoomItem) => {
+  if (z.ease === "slow") {
+    const u = `clip((t-${n(z.start)})/${n(z.end - z.start)},0,1)`;
+    return `(between(t,${n(z.start)},${n(z.end)})*(${u})*(${u})*(3-2*${u}))`;
+  }
+  return envelopeExpr(z.start, z.end, ZOOM_RAMPS[z.ease].in, ZOOM_RAMPS[z.ease].out, z.ease === "smooth");
+};
 const shakeAmpAt = (s: ShakeItem, t: number, width: number) =>
   s.intensity * SHAKE_PX * (width / 1080) * envelopeAt(t, s.start, s.end, SHAKE_RAMP, SHAKE_RAMP, false);
 const shakeAmpExpr = (s: ShakeItem, width: number) =>
@@ -224,5 +244,20 @@ export function overlayAnimExpr(item: OverlayItem): { scale: string; dx: string;
 export function overlappingZooms(items: TimelineItem[]): [ZoomItem, ZoomItem] | null {
   const zooms = items.filter((i): i is ZoomItem => i.kind === "zoom").sort((p, q) => p.start - q.start);
   for (let i = 1; i < zooms.length; i++) if (zooms[i]!.start < zooms[i - 1]!.end) return [zooms[i - 1]!, zooms[i]!];
+  return null;
+}
+
+/** First pair of slowmo items that overlap in time, or null (their speed changes cannot stack). */
+export function overlappingSlowmos(items: TimelineItem[]): [SlowmoItem, SlowmoItem] | null {
+  const slow = items.filter((i): i is SlowmoItem => i.kind === "slowmo").sort((p, q) => p.start - q.start);
+  for (let i = 1; i < slow.length; i++) if (slow[i]!.start < slow[i - 1]!.end) return [slow[i - 1]!, slow[i]!];
+  return null;
+}
+
+/** First pair of beats whose source ranges overlap, or null. The array order is the play order; overlap is by time. */
+export function overlappingBeats(beats: Beat[]): [Beat, Beat] | null {
+  const sorted = [...beats].sort((p, q) => p.start - q.start);
+  for (let i = 1; i < sorted.length; i++)
+    if (sorted[i]!.start < sorted[i - 1]!.end) return [sorted[i - 1]!, sorted[i]!];
   return null;
 }

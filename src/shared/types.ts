@@ -4,10 +4,15 @@
  * All rects are pixels in the source video's frame unless stated otherwise.
  */
 
+/** Who said a word (Advanced mode, speakers feature): the streamer on the facecam, or any other voice. */
+export type Speaker = "streamer" | "other";
+
 export interface Word {
   text: string;
   start: number;
   end: number;
+  /** Absent when speakers were not labelled. */
+  speaker?: Speaker;
 }
 
 export interface Segment {
@@ -23,6 +28,14 @@ export interface Transcript {
   /** Whisper model file name used. */
   model: string;
   segments: Segment[];
+  /** Set when words carry `speaker`: which diarizer labelled them and how the streamer was identified. */
+  speakers?: {
+    engine: "local" | "elevenlabs";
+    /** "mouth": speaker whose words best match mouth movement in the facecam; "talk-time": most talk time. */
+    streamerBy: "mouth" | "talk-time";
+    /** Anonymous speakers found. */
+    count: number;
+  };
 }
 
 /** RMS loudness of the audio track, one value per `step` seconds, in dBFS (<= 0, silence ~ -90). */
@@ -214,7 +227,7 @@ export interface ClipRender {
   renderedAt?: string;
 }
 
-export type QaCheck = "flash" | "black" | "frozen" | "loudness" | "truePeak" | "soundOverVoice";
+export type QaCheck = "flash" | "black" | "frozen" | "loudness" | "truePeak" | "soundOverVoice" | "captionSync";
 
 /** Measured checks of a rendered clip (Advanced mode, "quality checks" feature). Times are seconds into the output file. */
 export interface ClipQa {
@@ -266,6 +279,12 @@ export interface Clip {
   timeline: ClipTimeline;
   /** Set after a render when Advanced quality checks ran; absent on clips never checked. */
   qa?: ClipQa;
+  /** Advanced review verdict; absent when never reviewed. */
+  review?: ClipReview;
+  /** Review job in progress or failed; absent when idle (the verdict itself is `review`). */
+  reviewJob?: { status: "queued" | "running" | "error"; round?: number; error?: string };
+  /** Uploads, newest last; absent when never posted. */
+  posts?: ClipPost[];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -292,7 +311,8 @@ export interface ZoomItem extends TimelineItemBase {
   /** punch: snaps in (0.08 s) and out (0.12 s); smooth: eases over 0.4 s each way. */
   ease: ZoomEase;
 }
-export type ZoomEase = "punch" | "smooth";
+/** slow: long push-in, eases over the whole item (for 2 s and longer items). */
+export type ZoomEase = "punch" | "smooth" | "slow";
 
 /** Camera shake of the whole frame. */
 export interface ShakeItem extends TimelineItemBase {
@@ -308,7 +328,8 @@ export interface FlashItem extends TimelineItemBase {
   color: string;
 }
 
-export type LookId = "deepfry" | "bw" | "blur";
+/** cold / warm: colour grades (eq / colorbalance) for regret, danger and similar beats. */
+export type LookId = "deepfry" | "bw" | "blur" | "cold" | "warm";
 /** Colour treatment of the whole frame (under overlays and captions). */
 export interface LookItem extends TimelineItemBase {
   kind: "look";
@@ -339,6 +360,24 @@ export interface SoundItem extends TimelineItemBase {
   volume: number;
 }
 
+/**
+ * Music bed: a library sound (kind "sound") with a mood, looped or trimmed to fill the item, ducked under voices and
+ * faded out at `end`.
+ */
+export interface MusicItem extends TimelineItemBase {
+  kind: "music";
+  file: string;
+  /** 0..2 */
+  volume: number;
+}
+
+/** Slow motion of picture and sound over the item (lengthens the output). */
+export interface SlowmoItem extends TimelineItemBase {
+  kind: "slowmo";
+  /** 0.25..0.9, playback speed. */
+  rate: number;
+}
+
 export type VoiceFx = "earrape" | "bass" | "chipmunk" | "deep" | "echo" | "robot";
 /** Distortion of the clip's own audio over the item. */
 export interface VoiceItem extends TimelineItemBase {
@@ -348,7 +387,16 @@ export interface VoiceItem extends TimelineItemBase {
   volume: number;
 }
 
-export type TimelineItem = ZoomItem | ShakeItem | FlashItem | LookItem | OverlayItem | SoundItem | VoiceItem;
+export type TimelineItem =
+  | ZoomItem
+  | ShakeItem
+  | FlashItem
+  | LookItem
+  | OverlayItem
+  | SoundItem
+  | VoiceItem
+  | MusicItem
+  | SlowmoItem;
 export type TimelineItemKind = TimelineItem["kind"];
 
 export interface ClipTimeline {
@@ -358,6 +406,80 @@ export interface ClipTimeline {
    * its start. Source times inside the clip, 0.5..4 s long. Null = none.
    */
   teaser: { start: number; end: number } | null;
+  /**
+   * Story plan (Advanced mode): when present and non-empty, the output plays these source ranges in this order instead
+   * of the clip from start to end, and `teaser` is ignored. Absent on clips without a plan.
+   */
+  beats?: Beat[];
+}
+
+export const MUSIC_MOODS = ["sneaky", "sad", "chase", "epic", "funny", "calm"] as const;
+export type MusicMood = (typeof MUSIC_MOODS)[number];
+
+export const BEAT_ROLES = ["cold_open", "setup", "build", "payoff", "reaction", "outro"] as const;
+export type BeatRole = (typeof BEAT_ROLES)[number];
+export const BEAT_FEELINGS = ["shock", "mischief", "regret", "danger", "doom", "hype", "funny", "calm"] as const;
+export type BeatFeeling = (typeof BEAT_FEELINGS)[number];
+/** Closed list of treatments the planner may pick; a compiler turns each into ordinary timeline items. */
+export const BEAT_TREATMENTS = [
+  "none",
+  "rewind",
+  "shake",
+  "punch_in",
+  "push_in",
+  "slowmo",
+  "cold_grade",
+  "warm_grade",
+  "flash",
+  "music",
+  "banner",
+] as const;
+export type BeatTreatment = (typeof BEAT_TREATMENTS)[number];
+
+/** One story beat: a source range with one feeling and one treatment. Source times inside the clip; no overlaps. */
+export interface Beat {
+  id: string;
+  start: number;
+  end: number;
+  role: BeatRole;
+  feeling: BeatFeeling;
+  treatment: BeatTreatment;
+}
+
+export type ReviewCritic = "story" | "captions" | "technical" | "qa";
+export interface ReviewFault {
+  critic: ReviewCritic;
+  /** Output seconds, when the fault has a place. */
+  time: number | null;
+  detail: string;
+}
+
+/** Result of the Advanced review loop (plan, build, check, critics, judge). */
+export interface ClipReview {
+  status: "passed" | "needs-review";
+  rounds: number;
+  /** Model calls spent (planner + critics + judge), so cost is visible. */
+  modelCalls: number;
+  /** Faults of the last round; empty when passed. */
+  faults: ReviewFault[];
+  reviewedAt: string;
+  /** Render the verdict is about (ClipRender.renderedAt). */
+  renderedAt: string;
+}
+
+export type PostPlatform = "youtube" | "instagram" | "tiktok";
+export interface ClipPost {
+  platform: PostPlatform;
+  status: "uploading" | "posted" | "draft" | "error";
+  /** Platform id of the video and a link to it when known. */
+  remoteId?: string;
+  url?: string;
+  /** Visibility the platform reports (YouTube may force "private" for unverified API projects). */
+  privacy?: string;
+  error?: string;
+  postedAt: string;
+  /** Render that was uploaded. */
+  renderedAt: string;
 }
 
 /** Frozen template: assign `structuredClone(EMPTY_TIMELINE)`, never the object itself (a shared `items` would leak). */
@@ -384,6 +506,8 @@ export interface LibraryItem {
   width: number | null;
   height: number | null;
   addedAt: string;
+  /** Music mood of a sound (Advanced story plan picks music beds by it); absent = not music. */
+  mood?: MusicMood;
 }
 
 export type StageId = "download" | "transcribe" | "highlights" | "webcam";

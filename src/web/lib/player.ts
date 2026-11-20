@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 
+import { type TimeMap } from "../../shared/timemap";
 import { PlayerAudio } from "./audio";
 
 /** Which video the preview is showing: the source clip or the intro/outro library video. */
@@ -56,6 +57,9 @@ export class Player {
   private draw: (() => void) | null = null;
 
   private range = { start: 0, end: 0 };
+  /** The clip pass' time map while the clip is retimed (beats, slowmo); null plays the plain range. */
+  private map: TimeMap | null = null;
+  private segIndex = 0;
   private bookends: Record<"intro" | "outro", { src: string; video: HTMLVideoElement } | null> = {
     intro: null,
     outro: null,
@@ -181,9 +185,63 @@ export class Player {
     this.invalidate();
   }
 
+  /**
+   * Plays the clip through its time map (story beats, slowmo) instead of straight from start to end: the video jumps
+   * to the next segment at each boundary and plays at the segment's rate. Null (or no segments) = a plain clip.
+   */
+  setMap(map: TimeMap | null) {
+    this.map = map && map.segments.length > 0 ? map : null;
+    this.segIndex = 0;
+    if (!this.map) this.video.playbackRate = 1;
+    this.audio.setMap(this.map);
+    this.invalidate();
+  }
+
+  /** Index of the segment that holds the source moment `t` (with a little slack at its start), or -1. */
+  private segmentAt(t: number): number {
+    return this.map?.segments.findIndex((s) => t >= s.srcStart - 0.05 && t < s.srcEnd - 0.05) ?? -1;
+  }
+
+  /** While playing a retimed clip: sets the segment's rate and moves on at its end (or finds the segment after a seek). */
+  private followMap(t: number) {
+    const map = this.map;
+    if (!map) return;
+    const v = this.video;
+    const segments = map.segments;
+    let cur = segments[this.segIndex];
+    if (cur && t >= cur.srcEnd - 0.02 && t < cur.srcEnd + 0.5) {
+      // Finished this segment: the next one in play order, seeking only when it does not continue the source.
+      const next = segments[this.segIndex + 1];
+      if (!next) {
+        this.next("clip");
+        return;
+      }
+      this.segIndex++;
+      if (Math.abs(next.srcStart - cur.srcEnd) > 1e-3) v.currentTime = next.srcStart;
+      cur = next;
+    } else if (!cur || t < cur.srcStart - 0.3 || t >= cur.srcEnd + 0.5) {
+      // The playhead was moved (seek, scrub, another clip): find where it is in the plan, or the next piece after it.
+      let found = this.segmentAt(t);
+      if (found < 0) {
+        const later = segments.filter((s) => s.srcStart > t).toSorted((a, b) => a.srcStart - b.srcStart)[0];
+        found = later ? segments.indexOf(later) : -1;
+        if (!later) {
+          this.next("clip");
+          return;
+        }
+        v.currentTime = later.srcStart;
+      }
+      this.segIndex = found;
+      cur = segments[found]!;
+    }
+    if (cur && v.playbackRate !== cur.rate) v.playbackRate = cur.rate;
+  }
+
   seek(t: number) {
     const { start, end } = this.range;
-    const target = end > start ? Math.min(end, Math.max(start, t)) : Math.max(0, t);
+    let target = end > start ? Math.min(end, Math.max(start, t)) : Math.max(0, t);
+    // The clip start of a retimed clip is where its output starts, which beats may place elsewhere in the source.
+    if (this.map && target <= start + 1e-6) target = this.map.segments[0]!.srcStart;
     const resume = this.segment !== "clip" && this.playing;
     this.leaveBookend();
     this.video.currentTime = target;
@@ -244,8 +302,10 @@ export class Player {
     this.segment = target;
     const v = this.activeVideo;
     if (target === "clip") {
-      v.currentTime = this.range.start;
-      this.time = this.range.start;
+      const from = this.map?.segments[0]?.srcStart ?? this.range.start;
+      this.segIndex = 0;
+      v.currentTime = from;
+      this.time = from;
     } else {
       v.currentTime = 0;
       this.offset = 0;
@@ -267,7 +327,11 @@ export class Player {
       return v.play();
     }
     const { start, end } = this.range;
-    if (end > start && (v.currentTime >= end - 0.05 || v.currentTime < start)) v.currentTime = start;
+    const first = this.map?.segments[0];
+    if (first) {
+      // A retimed clip plays only its segments: from the first one unless the playhead is on played material.
+      if (this.segmentAt(v.currentTime) < 0) v.currentTime = first.srcStart;
+    } else if (end > start && (v.currentTime >= end - 0.05 || v.currentTime < start)) v.currentTime = start;
     return v.play();
   }
 
@@ -292,7 +356,8 @@ export class Player {
       const { start, end } = this.range;
       if (end > start && v.readyState >= 1 && !v.seeking) {
         const t = v.currentTime;
-        if (this.playing && t >= end) this.next("clip");
+        if (this.map && this.playing) this.followMap(t);
+        else if (this.playing && t >= end) this.next("clip");
         else if (t < start - 0.05 || t > end + 0.05) v.currentTime = Math.min(end, Math.max(start, t));
       }
       if (v.currentTime !== this.time) {

@@ -2,6 +2,7 @@ import {
   ArrowLeftToLine,
   ArrowRightToLine,
   Copy,
+  Disc3,
   Film,
   Flag,
   Loader2,
@@ -11,6 +12,7 @@ import {
   Sparkles,
   Sticker,
   Trash2,
+  Turtle,
   Type,
   Vibrate,
   Zap,
@@ -56,6 +58,7 @@ import {
   itemLabel,
   itemProblem,
   maxLength,
+  MUSIC_LENGTH,
   newItemId,
   OUTRO_ID,
   placeItem,
@@ -76,7 +79,9 @@ import {
   type Span,
   type TrackId,
 } from "../../lib/timeline";
+import { ClipAdvancedActions } from "../ClipAdvancedActions";
 import { useLibrary } from "../LibraryDialog";
+import { useSettings } from "../SettingsDialog";
 import { Button } from "../ui";
 
 /** Id the selection uses for the teaser block. */
@@ -97,6 +102,8 @@ const ICONS: Record<BlockKind, typeof ZoomIn> = {
   overlay: Type,
   sticker: Sticker,
   sound: Music,
+  music: Disc3,
+  slowmo: Turtle,
   voice: Mic,
   teaser: Flag,
 };
@@ -249,6 +256,8 @@ export function Timeline({
   onShowPreview,
 }: Props) {
   const library = useLibrary();
+  // Slow-mo and music beds belong to the Advanced story plan; the tools stay out of the way without it.
+  const advanced = useSettings().settings?.values.advancedMode ?? false;
   const items = clip.timeline.items;
   const teaser = clip.timeline.teaser;
   const length = clip.end - clip.start;
@@ -313,7 +322,9 @@ export function Timeline({
     [project.source, project.webcam.rect, clip.settings],
   );
 
-  const commit = (next: ClipTimeline) => edit(clip.id, { timeline: next }, true);
+  // The edit replaces the whole timeline, so everything but the items and the teaser (the story beats) is carried over.
+  const commit = (next: Pick<ClipTimeline, "items" | "teaser">) =>
+    edit(clip.id, { timeline: { ...latest.current.clip.timeline, ...next } }, true);
   const clipSpan: Span = { start: clip.start, end: clip.end };
 
   /** Latest values for pointer handlers, which outlive the render that created them. */
@@ -617,6 +628,8 @@ export function Timeline({
       file: sound.file,
       volume: 1,
     }));
+  const addMusic = (sound: LibraryItem) =>
+    addAt("music", MUSIC_LENGTH, (id, span) => ({ id, kind: "music", ...span, file: sound.file, volume: 0.5 }));
 
   /** Sets (or with null clears) the intro or outro through the settings, like any other clip setting. */
   const setBookend = (slot: BookendSlot, file: string | null) => {
@@ -651,9 +664,9 @@ export function Timeline({
   };
 
   // The picker and the upload call back later, so they go through the ref and see the playhead and items of that moment.
-  const pickers = useRef({ addSticker, addSound, setBookend });
+  const pickers = useRef({ addSticker, addSound, addMusic, setBookend });
   useLayoutEffect(() => {
-    pickers.current = { addSticker, addSound, setBookend };
+    pickers.current = { addSticker, addSound, addMusic, setBookend };
   });
 
   const sel = useMemo(() => new Set(selected), [selected]);
@@ -934,6 +947,18 @@ export function Timeline({
             <Music className="size-3.5" aria-hidden /> Sound
           </Button>
           {toolButton("voice", "Voice", Mic, "Voice distortion of the clip's audio, 1 s")}
+          {advanced && (
+            <>
+              {toolButton("slowmo", "Slow-mo", Turtle, "Slow motion of picture and sound, 2 s (makes the clip longer)")}
+              <Button
+                small
+                onClick={() => library.open({ kind: "sound", onPick: (item) => pickers.current.addMusic(item) })}
+                title="Music bed from the library: loops to fill the item, ducks under voices, fades out at the end"
+              >
+                <Disc3 className="size-3.5" aria-hidden /> Music
+              </Button>
+            </>
+          )}
         </fieldset>
         <span className="hidden h-5 w-px bg-zinc-700 md:block" aria-hidden />
         <fieldset disabled={locked || busy} className="flex flex-wrap items-center gap-1.5 disabled:opacity-60">
@@ -1014,6 +1039,13 @@ export function Timeline({
         <span className="text-xs text-zinc-400 tabular-nums">
           {items.length}/{MAX_TIMELINE_ITEMS}
         </span>
+        <ClipAdvancedActions
+          key={clip.id}
+          project={project}
+          clip={clip}
+          flushAll={flushAll}
+          applyProject={applyProject}
+        />
       </header>
 
       <div className="overflow-x-auto p-3">

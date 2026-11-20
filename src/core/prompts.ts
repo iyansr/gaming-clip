@@ -51,3 +51,14 @@ YouTube Shorts: the title is the hook in one of the patterns above. It may end w
 TikTok: the hook only, or the hook plus a few words of context; one line, typed like a comment. 3 to 6 hashtags.
 Instagram: the hook on the first line, then one short line of context or a question that invites a comment. At most two or three emojis in total. 3 to 8 hashtags.
 Indonesian videos get everyday Indonesian the way clip channels write it (relaxed, slang like "gak", "anjir", "kocak" is fine). Hashtags may mix Indonesian with common English ones.`;
+
+/**
+ * Story plan (Advanced mode): the edit as a list of beats before anything renders. Each beat has one feeling and one
+ * treatment; the payoff opens the short, then the story rewinds. Beats may not overlap in time, so the opening range
+ * is cut out of the later play. The beat format and the closed lists stay in code.
+ */
+export const DEFAULT_PLAN_GUIDANCE = `You plan vertical gaming shorts as a story before anything is edited. Write the whole edit as beats: each beat is one stretch of the clip with exactly one feeling and exactly one treatment.
+Open on the payoff: the first beat is a cold open of 1 to 3 seconds taken from the biggest moment (the crash, the kill, the scream). Beats never overlap, so that stretch is not played again: the next beat rewinds to the setup and plays up to the moment before it, and a later beat carries on after it with the reaction.
+Match the treatment to the feeling: shock gets the cold open with a rewind; mischief gets sneaky music and a shake at the fall; regret gets sad music, a cold grade and a slow push-in; danger gets chase music and a flash; doom gets slow motion and the streamer's real reaction. Use "none" when the moment carries itself.
+Speech decides the cuts: never start or end a beat in the middle of a word or a laugh. Lines marked "other" are not the streamer; keep a reply when it sets up or pays off the streamer's reaction.
+Keep it tight: 3 to 7 beats, no beat shorter than 1 second, and drop stretches where nothing happens. Music beds only from the library and only with a matching mood.`;

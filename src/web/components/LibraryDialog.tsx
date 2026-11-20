@@ -12,7 +12,7 @@ import {
 } from "react";
 
 import { LIBRARY_LIMITS, LIBRARY_TYPES } from "../../shared/library";
-import type { LibraryItem, LibraryKind } from "../../shared/types";
+import { MUSIC_MOODS, type LibraryItem, type LibraryKind } from "../../shared/types";
 import {
   api,
   errorMessage,
@@ -23,6 +23,7 @@ import {
   uploadLibraryFile,
 } from "../lib/api";
 import { cn } from "../lib/format";
+import { useSettings } from "./SettingsDialog";
 import { Button, inputClass, ProgressBar } from "./ui";
 
 /** What a picker wants: items of one kind, handed to `onPick` (the dialog closes) instead of just managed. */
@@ -454,9 +455,12 @@ function LibraryRow({
   onPick: (() => void) | null;
 }) {
   const { upsert, drop } = useLibrary();
+  // Moods only matter to the Advanced story plan, which picks music beds by mood.
+  const advanced = useSettings().settings?.values.advancedMode ?? false;
   const [draft, setDraft] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [moodBusy, setMoodBusy] = useState(false);
 
   const rename = async () => {
     const next = draft?.trim() ?? "";
@@ -467,6 +471,20 @@ function LibraryRow({
       upsert(await api.renameLibraryItem(item.file, next));
     } catch (e) {
       setProblem(errorMessage(e));
+    }
+  };
+
+  const setMood = async (value: string) => {
+    const mood = MUSIC_MOODS.find((m) => m === value) ?? null;
+    if (mood === (item.mood ?? null)) return;
+    setProblem(null);
+    setMoodBusy(true);
+    try {
+      upsert(await api.setLibraryMood(item.file, mood));
+    } catch (e) {
+      setProblem(errorMessage(e));
+    } finally {
+      setMoodBusy(false);
     }
   };
 
@@ -516,7 +534,28 @@ function LibraryRow({
             aria-label={`Name of ${item.name}`}
             className={cn(inputClass, "h-8")}
           />
-          <span className="text-xs text-zinc-400 tabular-nums">{fmtMeta(item)}</span>
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
+            <span className="tabular-nums">{fmtMeta(item)}</span>
+            {advanced && item.kind === "sound" && (
+              <label className="flex items-center gap-1.5">
+                Mood
+                <select
+                  value={item.mood ?? ""}
+                  disabled={moodBusy}
+                  onChange={(e) => void setMood(e.target.value)}
+                  title="The story plan picks music beds by mood"
+                  className="h-6 rounded border border-zinc-700 bg-zinc-950 px-1 text-xs text-zinc-200 focus:border-indigo-400 disabled:opacity-50"
+                >
+                  <option value="">none</option>
+                  {MUSIC_MOODS.map((mood) => (
+                    <option key={mood} value={mood}>
+                      {mood}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </span>
         </div>
         {onPick && (
           <Button variant="primary" small onClick={onPick}>

@@ -508,3 +508,241 @@ describe("renderClip with a timeline", () => {
     expect((await stat(outputs.full!)).size).toBeGreaterThan(0);
   });
 });
+
+describe("pre-Advanced timelines keep their filter graph", () => {
+  // The filter_complex of this timeline, captured from the renderer at the commit before the story plan existed
+  // (tests/fixtures/pre-advanced-filtergraphs.json). Beats, slowmo and music must not change a byte of it.
+  const items: TimelineItem[] = [
+    { id: "z", kind: "zoom", start: at(0.2), end: at(1.2), scale: 2, x: 0.3, y: 0.4, ease: "punch" },
+    { id: "z2", kind: "zoom", start: at(1.3), end: at(2.3), scale: 1.5, x: 0.5, y: 0.5, ease: "smooth" },
+    shake,
+    flash,
+    look,
+    { id: "l2", kind: "look", start: at(1), end: at(1.5), look: "bw" },
+    { ...text, overTeaser: true },
+    sound,
+    voice,
+    { id: "v2", kind: "voice", start: at(2), end: at(2.5), preset: "echo", volume: 0.8 },
+  ];
+  const filterOf = (args: string[]) => args[args.indexOf("-filter_complex") + 1];
+
+  test("the filter graph is byte-identical to the one captured before Advanced mode", async () => {
+    const golden = (await Bun.file(
+      join(import.meta.dir, "fixtures", "pre-advanced-filtergraphs.json"),
+    ).json()) as Record<string, string>;
+    const j = job(
+      "golden.mp4",
+      { items, teaser: null },
+      {
+        settings: { ...DEFAULT_CLIP_SETTINGS, layout: "split", subtitles: true },
+        webcam: { x: 0, y: 0, w: 100, h: 56 },
+      },
+    );
+    const plan = await planGraph(j, join(dir, "golden.partial.mp4"), []);
+    expect(plan.retime).toBeNull();
+    expect(filterOf(buildEncodeArgs(j, plan, null, "30", ["-c:v", "libx264"], "o.partial.mp4"))).toBe(golden.items!);
+    expect(filterOf(buildEncodeArgs(j, plan, { y: 700 }, "30", ["-c:v", "libx264"], "o.partial.mp4"))).toBe(
+      golden["items-cap"]!,
+    );
+  });
+});
+
+describe("beats, slowmo, music and the new looks", () => {
+  /** Brightness grows with time (luma = 64 t), so the frame tells which part of the source plays. */
+  const ramp = () => join(dir, "ramp.mp4");
+  const rampJob = (out: string, timeline: Partial<ClipTimeline>, over: Partial<RenderJob> = {}) =>
+    job(out, { items: [], teaser: null, ...timeline }, { sourcePath: ramp(), ...over });
+  const beat = (id: string, start: number, end: number) => ({
+    id,
+    start,
+    end,
+    role: "build" as const,
+    feeling: "calm" as const,
+    treatment: "none" as const,
+  });
+  const lum = async (path: string, t: number) => mean(await frame(path, t));
+
+  /** Mean R, G, B of the whole frame at `t`. */
+  async function rgb(path: string, t: number): Promise<number[]> {
+    const proc = Bun.spawn(
+      [
+        BIN.ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        String(t),
+        "-i",
+        path,
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=1:1:flags=area,format=rgb24",
+        "-f",
+        "rawvideo",
+        "-",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const bytes = new Uint8Array(await new Response(proc.stdout).arrayBuffer());
+    await proc.exited;
+    return [...bytes];
+  }
+
+  /** Mean volume (dB) of the band around `hz`, from bandpass + volumedetect. */
+  async function bandVolume(path: string, hz: number): Promise<number> {
+    const proc = Bun.spawn(
+      [
+        BIN.ffmpeg,
+        "-hide_banner",
+        "-i",
+        path,
+        "-af",
+        `bandpass=f=${hz}:width_type=h:w=40,volumedetect`,
+        "-f",
+        "null",
+        "-",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const stderr = await new Response(proc.stderr).text();
+    await proc.exited;
+    return Number(/mean_volume: (-?[\d.]+) dB/.exec(stderr)![1]);
+  }
+
+  beforeAll(async () => {
+    const encoder = await videoEncoderArgs();
+    await ff([
+      "-f",
+      "lavfi",
+      "-i",
+      "nullsrc=size=320x180:rate=30:duration=4,geq=lum='min(255,64*T)':cb=128:cr=128",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:sample_rate=44100:duration=4",
+      "-filter:a",
+      "volume=1.6",
+      ...encoder,
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "aac",
+      ramp(),
+    ]);
+    await ff(["-f", "lavfi", "-i", "sine=frequency=300:duration=2", join(library, "bed.wav")]);
+  });
+
+  test("beats play in beat order: the later part of the source comes first", async () => {
+    const out = join(dir, "beats.mp4");
+    await renderClip(rampJob("beats.mp4", { beats: [beat("b1", 2.5, 3.5), beat("b2", 0.5, 1.5)] }), ignore);
+    const info = await probe(out);
+    expect(Math.abs(info.duration - 2)).toBeLessThan(0.1);
+    expect(info.audio).toMatchObject({ sample_rate: "48000", channels: 2 });
+    // Output 0.5 s shows source 3.0 s (luma ~192); output 1.5 s shows source 1.0 s (~64).
+    expect(await lum(out, 0.5)).toBeGreaterThan((await lum(out, 1.5)) + 60);
+  }, 120_000);
+
+  test("slowmo lengthens the output and keeps the sound", async () => {
+    const out = join(dir, "slowmo.mp4");
+    await renderClip(
+      rampJob("slowmo.mp4", { items: [{ id: "sm", kind: "slowmo", start: at(1), end: at(2), rate: 0.5 }] }),
+      ignore,
+    );
+    const info = await probe(out);
+    // 3 s of clip, 1 s of it at half speed: 4 s.
+    expect(Math.abs(info.duration - 4)).toBeLessThan(0.15);
+    expect(info.audio).toBeDefined();
+    // Output 1.5 s is half way through the slowed second: source 1.5 s + 0.25 s... = at(1.25) = 1.75 s -> luma ~112.
+    expect(Math.abs((await lum(out, 1.5)) - 112)).toBeLessThan(20);
+  }, 120_000);
+
+  test("captions follow the words through a reorder", async () => {
+    const words = [
+      { text: "HELLO", start: 2.6, end: 3.1 },
+      { text: "WORLD", start: 0.9, end: 1.3 },
+    ];
+    const timeline = { beats: [beat("b1", 2.5, 3.5), beat("b2", 0.5, 1.5)] };
+    const out = join(dir, "beats-cap.mp4");
+    await renderClip(rampJob("beats-cap.mp4", timeline, { words, settings: { ...settings, subtitles: true } }), ignore);
+    // The caption is drawn in the band around captionY (0.7 of the height); the ramp is flat grey within a frame, so
+    // any pixel far from the band's typical value is caption.
+    const whites = async (t: number) => {
+      const band = (await frame(out, t)).slice(62 * 54, 73 * 54);
+      const typical = [...band].sort((a, b) => a - b)[band.length >> 1]!;
+      return band.filter((value) => Math.abs(value - typical) > 40).length;
+    };
+    // HELLO is spoken at source 2.6..3.1 = output 0.1..0.6, WORLD at source 0.9..1.3 = output 1.4..1.8; a cue stays
+    // up 0.4 s after its last word, so nothing shows between 1.0 and 1.4.
+    expect(await whites(0.3)).toBeGreaterThan(15);
+    expect(await whites(1.6)).toBeGreaterThan(15);
+    expect(await whites(0.03)).toBe(0);
+    expect(await whites(1.2)).toBe(0);
+  }, 120_000);
+
+  test("a music bed loops, fades out and ducks under the clip audio", async () => {
+    const music: TimelineItem = { id: "m", kind: "music", start: at(0), end: at(3), file: "bed.wav", volume: 1 };
+    const withVoice = join(dir, "music.mp4");
+    const noVoice = join(dir, "music-silent.mp4");
+    const j = rampJob("music.mp4", { items: [music] });
+    const args = buildEncodeArgs(j, await planGraph(j, join(dir, "m.partial.mp4"), []), null, "30", [], "x.mp4");
+    // The 2 s bed is shorter than its 3 s item: its input loops.
+    expect(args.join(" ")).toContain("-stream_loop -1 -i");
+    await renderClip(j, ignore);
+    await renderClip(rampJob("music-silent.mp4", { items: [music] }, { sourcePath: join(dir, "silent.mp4") }), ignore);
+    const info = await probe(withVoice);
+    expect(Math.abs(info.duration - 3)).toBeLessThan(0.15);
+    // The same bed over a source without sound is not ducked: its 300 Hz band is clearly louder.
+    expect(await bandVolume(noVoice, 300)).toBeGreaterThan((await bandVolume(withVoice, 300)) + 3);
+  }, 120_000);
+
+  test("cold and warm looks tint the frame in opposite directions", async () => {
+    const render = async (name: string, items: TimelineItem[]) => {
+      await renderClip(rampJob(name, { items }), ignore);
+      return rgb(join(dir, name), 1);
+    };
+    const [plain, cold, warm] = await Promise.all([
+      render("look-plain.mp4", []),
+      render("look-cold.mp4", [{ id: "c", kind: "look", start: at(0), end: at(3), look: "cold" }]),
+      render("look-warm.mp4", [{ id: "w", kind: "look", start: at(0), end: at(3), look: "warm" }]),
+    ]);
+    const tint = ([r, , b]: number[]) => b! - r!;
+    expect(tint(cold)).toBeGreaterThan(tint(plain) + 8);
+    expect(tint(warm)).toBeLessThan(tint(plain) - 8);
+  }, 120_000);
+
+  test("a slow zoom grows over its whole item", async () => {
+    const zoomSlow: TimelineItem = {
+      id: "zs",
+      kind: "zoom",
+      start: at(0),
+      end: at(3),
+      scale: 2,
+      x: 0.5,
+      y: 0.5,
+      ease: "slow",
+    };
+    const zoomed = join(dir, "slow-zoom.mp4");
+    await renderClip(job("slow-zoom.mp4", { items: [zoomSlow], teaser: null }), ignore);
+    const plain = join(dir, "slow-plain.mp4");
+    await renderClip(job("slow-plain.mp4", { items: [], teaser: null }), ignore);
+    const early = meanAbsDiff(await frame(zoomed, 0.3), await frame(plain, 0.3));
+    const late = meanAbsDiff(await frame(zoomed, 2.7), await frame(plain, 2.7));
+    expect(late).toBeGreaterThan(early);
+  }, 120_000);
+
+  test("a source without audio renders beats with no audio track", async () => {
+    const out = join(dir, "beats-silent.mp4");
+    await renderClip(
+      rampJob(
+        "beats-silent.mp4",
+        { beats: [beat("b1", 2.5, 3.5), beat("b2", 0.5, 1.5)] },
+        { sourcePath: join(dir, "silent.mp4") },
+      ),
+      ignore,
+    );
+    const info = await probe(out);
+    expect(info.audio).toBeUndefined();
+    expect(Math.abs(info.duration - 2)).toBeLessThan(0.1);
+  }, 120_000);
+});

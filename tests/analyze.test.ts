@@ -343,6 +343,7 @@ describe("analysis of a synthetic source", () => {
     transcript: join(dir, "transcript.json"),
     loudness: join(dir, "loudness.json"),
     events,
+    speakers: join(dir, "speakers.json"),
     clipsDir: join(dir, "clips"),
   });
 

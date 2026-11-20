@@ -69,6 +69,15 @@ export function PromptsSection({ settings, draft, update }: SectionProps) {
         fallback={settings.defaults.socialPrompt}
         onChange={(socialPrompt) => update({ socialPrompt })}
       />
+      {draft.advancedMode && (
+        <PromptEditor
+          label="Story plan: how clips are built"
+          help="Used by Advanced story plan. Describe how a clip should be told: which moments open it, what to reorder, and which music, looks and slow motion to use."
+          value={draft.planPrompt}
+          fallback={settings.defaults.planPrompt}
+          onChange={(planPrompt) => update({ planPrompt })}
+        />
+      )}
       <p className="text-xs text-zinc-400">
         Saving the built-in text unchanged keeps following the default. Changes apply to the next AI run.
       </p>

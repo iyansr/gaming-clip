@@ -20,6 +20,7 @@ const ENV_KEYS = [
   "LLM_MODEL",
   "WHISPER_MODEL",
   "GCLIP_RENDER_JOBS",
+  "ELEVENLABS_API_KEY",
 ];
 
 interface Running {
@@ -259,6 +260,12 @@ describe("settings", () => {
       ["loudness target too low", { advLoudnessTarget: -31 }],
       ["loudness target too high", { advLoudnessTarget: -4 }],
       ["loudness target a string", { advLoudnessTarget: "-14" }],
+      ["unknown speakers engine", { advSpeakers: "cloud" }],
+      ["story plan not a boolean", { advStoryPlan: "yes" }],
+      ["rules too long", { advRules: "a".repeat(6001) }],
+      ["elevenlabs key with newline", { elevenLabsApiKey: "a\nb" }],
+      ["plan model with shell syntax", { planModel: "x; rm -rf /" }],
+      ["unknown review effort", { reviewEffort: "ultra" }],
     ];
     for (const [name, body] of bad) {
       const res = await patch(server, body);

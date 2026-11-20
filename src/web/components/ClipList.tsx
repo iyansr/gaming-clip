@@ -1,6 +1,7 @@
 import { AlertCircle, CheckCircle2, Captions, Clapperboard, FolderOpen, ImageIcon, Loader2, Plus } from "lucide-react";
 
-import type { Clip, ClipQa, ClipSource, Project } from "../../shared/types";
+import type { Clip, ClipPost, ClipQa, ClipReview, ClipSource, PostPlatform, Project } from "../../shared/types";
+import { PLATFORM_LABELS } from "../lib/api";
 import { cn, FILE_MANAGER, fmtTime } from "../lib/format";
 import { Badge, Button, Empty, ProgressBar } from "./ui";
 
@@ -234,6 +235,7 @@ function ClipCard({
             </span>
             {/* Only for the render the check measured: a newer render has no verdict until it is checked. */}
             {clip.qa && clip.qa.renderedAt === r.renderedAt && <QaBadge qa={clip.qa} />}
+            {clip.review && clip.review.renderedAt === r.renderedAt && <ReviewBadge review={clip.review} />}
           </span>
         )}
         {r.status === "error" && (
@@ -260,6 +262,7 @@ function ClipCard({
           </Button>
         )}
       </div>
+      {clip.posts && <PostBadges posts={clip.posts} renderedAt={r.renderedAt} />}
     </li>
   );
 }
@@ -281,5 +284,88 @@ function QaBadge({ qa }: { qa: ClipQa }) {
       {qa.faults.length} {qa.faults.length === 1 ? "fault" : "faults"}
       <span className="sr-only">: {lines.join("; ")}</span>
     </Badge>
+  );
+}
+
+/** Verdict of the Advanced review loop, with the rounds and model calls it cost (cost stays visible). */
+function ReviewBadge({ review }: { review: ClipReview }) {
+  const cost = `${review.rounds} ${review.rounds === 1 ? "round" : "rounds"}, ${review.modelCalls} model ${review.modelCalls === 1 ? "call" : "calls"}`;
+  if (review.status === "passed") {
+    return (
+      <Badge tone="good" title={`Review passed: ${cost}`}>
+        Reviewed ✓<span className="sr-only">: {cost}</span>
+      </Badge>
+    );
+  }
+  const lines = review.faults.map(
+    (fault) => `${fault.critic}${fault.time === null ? "" : ` @ ${fault.time.toFixed(1)} s`}: ${fault.detail}`,
+  );
+  return (
+    <Badge tone="warn" title={[`Needs review (${cost})`, ...lines].join("\n")}>
+      Needs review
+      <span className="sr-only">
+        : {cost}. {lines.join("; ")}
+      </span>
+    </Badge>
+  );
+}
+
+const POST_STATUS: Record<ClipPost["status"], { label: string; tone: "good" | "info" | "bad" | "neutral" }> = {
+  uploading: { label: "uploading", tone: "info" },
+  posted: { label: "posted", tone: "good" },
+  draft: { label: "draft", tone: "neutral" },
+  error: { label: "failed", tone: "bad" },
+};
+
+/** The newest post of each platform, in the order of the platforms. */
+function latestPosts(posts: ClipPost[]): ClipPost[] {
+  const latest = new Map<PostPlatform, ClipPost>();
+  for (const post of posts) {
+    const seen = latest.get(post.platform);
+    if (!seen || post.postedAt > seen.postedAt) latest.set(post.platform, post);
+  }
+  return (Object.keys(PLATFORM_LABELS) as PostPlatform[]).flatMap((platform) => latest.get(platform) ?? []);
+}
+
+/** Where the clip went. Lives outside the card button: a post link is a link, and links cannot nest in buttons. */
+function PostBadges({ posts, renderedAt }: { posts: ClipPost[]; renderedAt: string | undefined }) {
+  const latest = latestPosts(posts);
+  if (latest.length === 0) return null;
+  return (
+    <ul className="flex flex-wrap gap-1.5 px-2.5 pb-2 pl-9" aria-label="Posts">
+      {latest.map((post) => {
+        const { label, tone } = POST_STATUS[post.status];
+        const stale = post.renderedAt !== renderedAt;
+        const title = [
+          `${PLATFORM_LABELS[post.platform]}: ${label}`,
+          post.privacy ? `visibility ${post.privacy}` : null,
+          post.error,
+          stale ? "an older render of this clip" : null,
+        ]
+          .filter(Boolean)
+          .join(", ");
+        return (
+          <li key={post.platform}>
+            <Badge tone={tone} title={title}>
+              {post.url && /^https?:\/\//i.test(post.url) ? (
+                <a
+                  href={post.url}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="underline decoration-dotted underline-offset-2 hover:text-white focus-visible:outline-2 focus-visible:outline-indigo-400"
+                >
+                  {PLATFORM_LABELS[post.platform]} {label}
+                </a>
+              ) : (
+                <>
+                  {PLATFORM_LABELS[post.platform]} {label}
+                </>
+              )}
+              {post.status === "error" && post.error && <span className="sr-only">: {post.error}</span>}
+            </Badge>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

@@ -22,6 +22,8 @@ export interface ThumbnailSearch {
   end: number;
   webcam: Rect | null;
   loudness: LoudnessEnvelope | null;
+  /** Source ranges that play in the output (story beats); absent = the whole of [start, end]. */
+  playing?: { start: number; end: number }[];
 }
 
 export interface ThumbnailJob {
@@ -124,7 +126,11 @@ export async function suggestThumbnailTimes(
   const whole: Rect = { x: 0, y: 0, w: width, h: height };
   const cam: Rect | null = webcam && { x: webcam.x * k, y: webcam.y * k, w: webcam.w * k, h: webcam.h * k };
 
-  const times = probeTimes(input.start, Math.min(input.end, source.duration), input.loudness);
+  // With beats only the ranges that play can give a cover; each is searched like a clip of its own.
+  const ranges = input.playing ?? [{ start: input.start, end: input.end }];
+  const times = ranges.flatMap((range) =>
+    probeTimes(range.start, Math.min(range.end, source.duration), input.loudness),
+  );
   const probes: { time: number; loud: number; frame: number; cam: number; luma: number }[] = [];
   let next = 0;
   await Promise.all(

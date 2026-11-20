@@ -1,7 +1,7 @@
 import { Copy, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 
-import { ZOOM_LIMITS } from "../../../shared/effects";
+import { SLOWMO_RATE, ZOOM_LIMITS } from "../../../shared/effects";
 import type {
   Clip,
   ClipTimeline,
@@ -25,6 +25,7 @@ import {
 } from "../../lib/timeline";
 import { ColorField } from "../CustomLayoutPanel";
 import { useLibrary } from "../LibraryDialog";
+import { useSettings } from "../SettingsDialog";
 import { Button, Panel } from "../ui";
 import { DecimalSlider, SecondsField, SelectField } from "./fields";
 
@@ -38,8 +39,11 @@ interface Props {
 const EASES: { value: ZoomEase; label: string }[] = [
   { value: "punch", label: "Punch" },
   { value: "smooth", label: "Smooth" },
+  { value: "slow", label: "Slow push-in" },
 ];
 const LOOKS = (Object.keys(LOOK_LABELS) as LookId[]).map((value) => ({ value, label: LOOK_LABELS[value] }));
+/** Looks that belong to the Advanced story plan; offered only with Advanced mode on, or when a selected item uses one. */
+const ADVANCED_LOOKS: LookId[] = ["cold", "warm"];
 const VOICES = (Object.keys(VOICE_LABELS) as VoiceFx[]).map((value) => ({ value, label: VOICE_LABELS[value] }));
 const ANIMATIONS: { value: OverlayAnimation; label: string }[] = [
   { value: "pop", label: "Pop" },
@@ -57,9 +61,18 @@ type OfKind<K extends Kind> = Extract<TimelineItem, { kind: K }>;
  */
 export function MultiInspector({ clip, edit, selected, onSelect }: Props) {
   const { byFile } = useLibrary();
+  const advanced = useSettings().settings?.values.advancedMode ?? false;
   const { items, teaser } = clip.timeline;
   const ids = useMemo(() => new Set(selected), [selected]);
   const members = items.filter((i) => ids.has(i.id));
+  // With Advanced mode off the choices are exactly the ones of before; a selected item that uses one keeps it listed.
+  const looks = LOOKS.filter(
+    (o) =>
+      advanced || !ADVANCED_LOOKS.includes(o.value) || members.some((m) => m.kind === "look" && m.look === o.value),
+  );
+  const eases = EASES.filter(
+    (o) => advanced || o.value !== "slow" || members.some((m) => m.kind === "zoom" && m.ease === "slow"),
+  );
   const locked = clip.render.status === "queued" || clip.render.status === "rendering";
   if (members.length < 2) return null;
 
@@ -67,7 +80,9 @@ export function MultiInspector({ clip, edit, selected, onSelect }: Props) {
   for (const m of members) counts.set(blockKind(m), (counts.get(blockKind(m)) ?? 0) + 1);
   const kind = members.every((m) => m.kind === members[0]!.kind) ? members[0]!.kind : null;
 
-  const commit = (next: ClipTimeline, immediate = false) => edit(clip.id, { timeline: next }, immediate);
+  // The edit replaces the whole timeline, so everything but the items and the teaser (the story beats) is carried over.
+  const commit = (next: Pick<ClipTimeline, "items" | "teaser">, immediate = false) =>
+    edit(clip.id, { timeline: { ...clip.timeline, ...next } }, immediate);
   /** Sets the same fields on every selected item of kind `k`; sliders pass immediate = false so a drag is one request. */
   const apply = <K extends Kind>(k: K, patch: Partial<OfKind<K>>, immediate = false) =>
     commit({ items: items.map((i) => (ids.has(i.id) && i.kind === k ? { ...i, ...patch } : i)), teaser }, immediate);
@@ -150,7 +165,7 @@ export function MultiInspector({ clip, edit, selected, onSelect }: Props) {
             <SelectField
               label="Ease"
               value={first.ease}
-              options={EASES}
+              options={eases}
               onChange={(ease) => apply("zoom", { ease }, true)}
             />
           </>
@@ -176,7 +191,7 @@ export function MultiInspector({ clip, edit, selected, onSelect }: Props) {
           <SelectField
             label="Look"
             value={first.look}
-            options={LOOKS}
+            options={looks}
             onChange={(look) => apply("look", { look }, true)}
           />
         )}
@@ -208,6 +223,28 @@ export function MultiInspector({ clip, edit, selected, onSelect }: Props) {
             step={0.05}
             format={(v) => `${Math.round(v * 100)}%`}
             onChange={(volume) => apply("sound", { volume: round3(clamp(volume, 0, 2)) })}
+          />
+        )}
+        {first.kind === "music" && kind === "music" && (
+          <DecimalSlider
+            label="Volume"
+            value={first.volume}
+            min={0}
+            max={2}
+            step={0.05}
+            format={(v) => `${Math.round(v * 100)}%`}
+            onChange={(volume) => apply("music", { volume: round3(clamp(volume, 0, 2)) })}
+          />
+        )}
+        {first.kind === "slowmo" && kind === "slowmo" && (
+          <DecimalSlider
+            label="Speed"
+            value={first.rate}
+            min={SLOWMO_RATE.min}
+            max={SLOWMO_RATE.max}
+            step={0.05}
+            format={(v) => `${v.toFixed(2)}×`}
+            onChange={(rate) => apply("slowmo", { rate: round3(clamp(rate, SLOWMO_RATE.min, SLOWMO_RATE.max)) })}
           />
         )}
         {first.kind === "overlay" && kind === "overlay" && (

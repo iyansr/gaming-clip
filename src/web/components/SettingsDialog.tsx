@@ -11,10 +11,12 @@ import {
   type ReactNode,
 } from "react";
 
+import type { RuleResult } from "../../core/rules";
 import type { WhisperModelStatus } from "../../core/whisper-models";
 import { api, errorMessage } from "../lib/api";
 import { buildPatch, draftFrom, type Draft, type SettingsResponse } from "../lib/settings";
 import { useToast } from "../lib/toast";
+import { AccountsSection } from "./settings/AccountsSection";
 import { AdvancedSection } from "./settings/AdvancedSection";
 import { AiSection } from "./settings/AiSection";
 import { AboutSection, RenderingSection } from "./settings/OtherSections";
@@ -233,6 +235,25 @@ function SettingsForm({ onDirty, onSaved, onClose, requestClose, confirmDiscard,
     );
   }
 
+  // A rule is saved by the server at once. Reload the saved settings so the Rules text shows a new line; the other
+  // unsaved edits stay, and unsaved edits of the Rules text itself keep their text with the new line below.
+  const ruleAdded = async (result: RuleResult) => {
+    try {
+      const next = await api.settings();
+      setLoaded(next);
+      setDraft((current) => {
+        if (!current) return current;
+        const untouched = current.advRules.trim() === loaded.values.advRules.trim();
+        if (untouched) return { ...current, advRules: next.values.advRules };
+        if (result.kind !== "note") return current;
+        return { ...current, advRules: `${current.advRules.trimEnd()}\n${result.line}` };
+      });
+      onSaved(next);
+    } catch (error) {
+      toast.error(error);
+    }
+  };
+
   const update = (change: Partial<Draft>) => setDraft((current) => (current ? { ...current, ...change } : current));
   const section = { settings: loaded, draft, update };
 
@@ -243,7 +264,9 @@ function SettingsForm({ onDirty, onSaved, onClose, requestClose, confirmDiscard,
         <PromptsSection {...section} />
         <TranscriptionSection {...section} models={models} onDownload={download} />
         <RenderingSection {...section} />
-        <AdvancedSection {...section} />
+        <AdvancedSection {...section} onRuleAdded={(result) => void ruleAdded(result)} />
+        {/* Posting needs the saved switch: the account routes refuse while Advanced mode is off on the server. */}
+        {loaded.values.advancedMode && <AccountsSection />}
         <AboutSection info={loaded.info} />
       </div>
       <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-zinc-800 bg-zinc-950 px-5 py-3">

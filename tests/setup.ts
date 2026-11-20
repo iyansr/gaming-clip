@@ -7,6 +7,7 @@ delete Bun.env.LLM_COMMAND;
 delete Bun.env.LLM_BASE_URL;
 delete Bun.env.LLM_MODEL;
 delete Bun.env.LLM_API_KEY;
+delete Bun.env.ELEVENLABS_API_KEY;
 
 // ... or saved from the Settings dialog: settings.json lives in the workspace, so tests get their own.
 // (Runs before any test file imports src/core/config.ts, which reads this variable once.)

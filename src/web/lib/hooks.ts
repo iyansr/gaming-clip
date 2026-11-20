@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 
 import { CAPTION_FONTS } from "../../shared/captions";
 import type { Clip, ClipSettings, ClipThumbnail, ClipTimeline, Project, Transcript, Word } from "../../shared/types";
-import { api, errorMessage, type ClipPatch } from "./api";
+import { api, errorMessage, type AccountsResponse, type ClipPatch } from "./api";
 import { useToast } from "./toast";
 
 /** Live project state from the SSE stream, with reconnect + backoff. */
@@ -300,4 +300,46 @@ export function useClipEdits(project: Project, applyProject: (p: Project) => voi
   );
 
   return { clips, edit, flush, flushAll, discard };
+}
+
+/**
+ * Posting accounts (Advanced mode): the status of each platform, refreshed whenever the window gets focus again, so a
+ * sign-in finished in another tab shows up when the user comes back. Does nothing while `enabled` is false.
+ * `apply` takes the answer of a route that returns the same shape (save config, disconnect).
+ */
+export function useAccounts(enabled: boolean) {
+  const [data, setData] = useState<AccountsResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setData(await api.accounts());
+      setError(null);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+    api
+      .accounts()
+      .then((response) => {
+        if (cancelled) return;
+        setData(response);
+        setError(null);
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) setError(errorMessage(e));
+      });
+    const onFocus = () => void refresh();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [enabled, refresh]);
+
+  return { data, error, refresh, apply: setData };
 }

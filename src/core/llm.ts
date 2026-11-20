@@ -1,15 +1,78 @@
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { extname, join } from "node:path";
 
 import Anthropic from "@anthropic-ai/sdk";
 import { AnthropicClient } from "@anvia/anthropic";
-import { defineCompletionModelControls, generateCompletion, type JsonObject } from "@anvia/core/completion";
+import {
+  defineCompletionModelControls,
+  generateCompletion,
+  type JsonObject,
+  type UserContentPart,
+} from "@anvia/core/completion";
 import { OpenAIClient } from "@anvia/openai";
 
-import { type LlmConfig, type LlmTask, getLlm } from "./settings";
+import { AI_COMMAND_PRESETS, type LlmConfig, type LlmTask, getLlm } from "./settings";
+
+/** A piece of a message: text, or a JPEG/PNG image given by absolute path. */
+export type ChatPart = { type: "text"; text: string } | { type: "image"; path: string };
 
 export interface ChatMessage {
   role: "system" | "user";
-  content: string;
+  content: string | ChatPart[];
+}
+
+/** The configured transport cannot take images (a custom LLM_COMMAND, or a model that refuses them): ask again text-only. */
+export class LlmImagesUnsupportedError extends Error {
+  override name = "LlmImagesUnsupportedError";
+}
+
+const IMAGE_TYPES: Record<string, string> = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+};
+
+function imageType(path: string): string {
+  const type = IMAGE_TYPES[extname(path).toLowerCase()];
+  if (!type) throw new Error(`Unsupported image file (use JPEG or PNG): ${path}`);
+  return type;
+}
+
+/** Image paths of all messages, in message and part order. */
+const imagePaths = (messages: ChatMessage[]): string[] =>
+  messages.flatMap((message) =>
+    typeof message.content === "string"
+      ? []
+      : message.content.flatMap((part) => (part.type === "image" ? [part.path] : [])),
+  );
+
+/** The text of a message; an image-free message of parts joins its texts. */
+const plainText = (content: ChatMessage["content"]): string =>
+  typeof content === "string"
+    ? content
+    : content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n");
+
+/**
+ * Preset apps whose command can be given image files. The match is on the exact preset command (what the settings
+ * presets produce); a custom LLM_COMMAND is opaque, so it never gets image flags.
+ */
+function imageCommandKind(command: string): "claude" | "codex" | null {
+  for (const kind of ["claude", "codex"] as const) {
+    const base = AI_COMMAND_PRESETS[kind].command;
+    if (command === base || command.startsWith(`${base} `)) return kind;
+  }
+  return null;
+}
+
+/**
+ * Whether the transport of `task` can take images: the API modes always (a model that refuses them is detected on the
+ * call), a command only for the Claude Code and Codex presets.
+ */
+export function llmSupportsImages(task?: LlmTask): boolean {
+  const llm = getLlm(task);
+  if (llm.mode === "off") return false;
+  return llm.mode === "command" ? imageCommandKind(llm.command) !== null : true;
 }
 
 const REQUEST_TIMEOUT_MS = 120_000;
@@ -96,11 +159,10 @@ function parseJsonAnswer(text: string): unknown {
 }
 
 /**
- * Ask through LLM_COMMAND: the prompt goes to the command's stdin, its stdout is the answer.
+ * Run `command` in `cwd`: `stdin` goes to the command's stdin, its stdout is the answer.
  * Runs in the temp dir so a coding-agent CLI does not load this repository's instructions.
  */
-async function askCommand(llm: LlmConfig, messages: ChatMessage[], signal?: AbortSignal): Promise<string> {
-  const { command } = llm;
+async function runCommand(command: string, cwd: string, stdin: string, signal?: AbortSignal): Promise<string> {
   const timeout = AbortSignal.timeout(COMMAND_TIMEOUT_MS);
   const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
   stop.throwIfAborted();
@@ -109,8 +171,8 @@ async function askCommand(llm: LlmConfig, messages: ChatMessage[], signal?: Abor
   // Windows: cmd.exe gets the command verbatim (`/s` strips the outer quotes) and `taskkill /T` kills the tree.
   const windows = process.platform === "win32";
   const proc = Bun.spawn(windows ? ["cmd.exe", "/d", "/s", "/c", `"${command}"`] : ["sh", "-c", command], {
-    cwd: tmpdir(),
-    stdin: new Blob([messages.map((message) => message.content).join("\n\n")]),
+    cwd,
+    stdin: new Blob([stdin]),
     stdout: "pipe",
     stderr: "pipe",
     ...(windows ? { windowsVerbatimArguments: true, windowsHide: true } : { detached: true }),
@@ -154,6 +216,66 @@ async function askCommand(llm: LlmConfig, messages: ChatMessage[], signal?: Abor
 }
 
 /**
+ * Ask through the AI app command. Text-only messages run exactly as before. With images the files are copied into a
+ * fresh temp dir that becomes the command's working directory, and only the two preset apps are supported:
+ * - Claude Code gets `--tools Read --permission-mode dontAsk`: Read is its only tool, and dontAsk denies whatever is not
+ *   pre-approved, so only the working directory (the frame copies) is readable. Measured against claude 2.1.322: with
+ *   the default permission mode a user's own allow rules let it read a file outside the directory, with dontAsk it was
+ *   denied. Bash, Edit and the network tools stay off, as in the text-only preset.
+ * - Codex gets `-i <file>` per image after the `-` prompt (the flag takes several values, so it must come last).
+ */
+async function askCommand(llm: LlmConfig, messages: ChatMessage[], signal?: AbortSignal): Promise<string> {
+  const paths = imagePaths(messages);
+  if (paths.length === 0)
+    return runCommand(
+      llm.command,
+      tmpdir(),
+      messages.map((message) => plainText(message.content)).join("\n\n"),
+      signal,
+    );
+  const kind = imageCommandKind(llm.command);
+  if (!kind) throw new LlmImagesUnsupportedError("This AI command cannot take images");
+  for (const path of paths) imageType(path);
+  const dir = await mkdtemp(join(tmpdir(), "gclip-frames-"));
+  try {
+    const names = await Promise.all(
+      paths.map(async (path, index) => {
+        const name = `frame-${index + 1}${extname(path).toLowerCase()}`;
+        await Bun.write(join(dir, name), Bun.file(path));
+        return name;
+      }),
+    );
+    let next = 0;
+    const body = messages
+      .map((message) =>
+        typeof message.content === "string"
+          ? message.content
+          : message.content
+              .map((part) => {
+                if (part.type === "text") return part.text;
+                const name = names[next++]!;
+                return kind === "claude" ? `[image ${next}: ${name}]` : `[image ${next}]`;
+              })
+              .join("\n"),
+      )
+      .join("\n\n");
+    const base = AI_COMMAND_PRESETS[kind].command;
+    const rest = llm.command.slice(base.length);
+    const prompt =
+      kind === "claude"
+        ? `The image files named below are in the current directory. Open each one with the Read tool before you answer.\n\n${body}`
+        : body;
+    const command =
+      kind === "claude"
+        ? `claude -p --tools Read --permission-mode dontAsk${rest}`
+        : `${base} ${names.map((name) => `-i ${name}`).join(" ")}${rest}`;
+    return await runCommand(command, dir, prompt, signal);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/**
  * Ask the model of `task` for a JSON answer: through the AI app command (LLM_COMMAND or a settings preset) when one
  * is chosen, otherwise through the OpenAI/Claude-compatible endpoint. A malformed answer (seen in practice: an
  * unescaped quote in a title) is asked for once more. Throws on transport errors and on a second unparsable answer.
@@ -185,6 +307,34 @@ const effortControls = (options: readonly string[]) =>
     reasoningEffort: { type: "select", label: "Reasoning effort", options },
   });
 
+/** What an API answers when its model has no vision (seen: "does not support image input", "image content is not supported"). */
+const IMAGES_REFUSED =
+  /(not support|unsupported|cannot|does not accept).{0,40}(image|vision|multimodal)|(image|vision|multimodal).{0,40}(not support|unsupported|not allowed|not accepted)/i;
+
+/** The user messages as one multimodal message: texts as given, images read and sent as base64. */
+async function userParts(messages: ChatMessage[]): Promise<UserContentPart[]> {
+  const parts: UserContentPart[] = [];
+  for (const message of messages) {
+    if (message.role === "system") {
+      if (typeof message.content !== "string" && message.content.some((part) => part.type === "image"))
+        throw new Error("A system message cannot carry images");
+      continue;
+    }
+    for (const part of typeof message.content === "string"
+      ? [{ type: "text" as const, text: message.content }]
+      : message.content) {
+      if (part.type === "text") {
+        parts.push({ type: "text", text: part.text });
+        continue;
+      }
+      const mediaType = imageType(part.path);
+      const data = Buffer.from(await Bun.file(part.path).arrayBuffer()).toString("base64");
+      parts.push({ type: "image", image: { type: "data", data }, mediaType });
+    }
+  }
+  return parts;
+}
+
 /** Ask through Anvia: an OpenAI-compatible (Chat Completions) or Anthropic-compatible (Messages) API. */
 async function askEndpoint(llm: LlmConfig, messages: ChatMessage[], signal?: AbortSignal): Promise<string> {
   if ((llm.mode !== "openai" && llm.mode !== "anthropic") || !llm.model)
@@ -194,15 +344,20 @@ async function askEndpoint(llm: LlmConfig, messages: ChatMessage[], signal?: Abo
   const timeoutMs = effort ? COMMAND_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
   // The SDKs refuse an empty key; local servers (Ollama, LM Studio) ignore whatever is sent.
   const client = { apiKey: llm.apiKey || "none", ...(llm.baseUrl ? { baseUrl: llm.baseUrl } : {}) };
+  const images = imagePaths(messages);
   const request = {
     instructions: messages
       .filter((message) => message.role === "system")
-      .map((message) => message.content)
+      .map((message) => plainText(message.content))
       .join("\n\n"),
-    prompt: messages
-      .filter((message) => message.role === "user")
-      .map((message) => message.content)
-      .join("\n\n"),
+    ...(images.length > 0
+      ? { messages: [{ role: "user" as const, content: await userParts(messages) }] }
+      : {
+          prompt: messages
+            .filter((message) => message.role === "user")
+            .map((message) => plainText(message.content))
+            .join("\n\n"),
+        }),
     abortSignal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
   };
   const complete = async (
@@ -267,6 +422,12 @@ async function askEndpoint(llm: LlmConfig, messages: ChatMessage[], signal?: Abo
     if (request.abortSignal.aborted)
       throw new Error(`LLM request timed out after ${timeoutMs / 1000}s`, { cause: error });
     const message = error instanceof Error ? error.message : String(error);
+    if (images.length > 0 && IMAGES_REFUSED.test(message)) {
+      const safe = llm.apiKey.length >= 4 ? message.replaceAll(llm.apiKey, "***") : message;
+      throw new LlmImagesUnsupportedError(`The model does not take images: ${safe.slice(0, BODY_EXCERPT)}`, {
+        cause: error,
+      });
+    }
     // An error body can echo the request; the key must never reach the UI or project warnings.
     throw new Error(
       `LLM request failed: ${(llm.apiKey.length >= 4 ? message.replaceAll(llm.apiKey, "***") : message).slice(0, BODY_EXCERPT)}`,

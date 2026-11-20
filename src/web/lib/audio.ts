@@ -1,5 +1,7 @@
+import type { TimeMap } from "../../shared/timemap";
 import type { SoundItem, VoiceFx, VoiceItem } from "../../shared/types";
 import { media } from "./api";
+import { outputAt } from "./retime";
 
 /** Sounds and voice effects of the active clip, in source time (the video's own clock). */
 export interface AudioPlan {
@@ -137,6 +139,7 @@ export class PlayerAudio {
   private bus: GainNode | null = null;
   private voice: VoiceChain | null = null;
   private plan: AudioPlan = EMPTY_PLAN;
+  private map: TimeMap | null = null;
   private readonly bytes = new Map<string, Promise<ArrayBuffer>>();
   private readonly buffers = new Map<string, Promise<AudioBuffer>>();
   private live = new Set<AudioBufferSourceNode>();
@@ -169,6 +172,12 @@ export class PlayerAudio {
     if (plan.voices.length > 0 && this.ctx) this.ensureVoice(this.ctx);
     if (!this.video.paused) void this.reschedule();
     else this.applyVoiceAt(this.video.currentTime);
+  }
+
+  /** Plays library sounds in the time of the clip pass (story beats, slowmo) instead of the source's; null = plain clip. */
+  setMap(map: TimeMap | null) {
+    this.map = map;
+    if (!this.video.paused) void this.reschedule();
   }
 
   /** Plays a library sound once, for the inspector and the library; `onEnded` fires when it stops for any reason. */
@@ -296,21 +305,36 @@ export class PlayerAudio {
     if (generation !== this.generation || this.video.paused || !this.bus) return;
     // Measured now, after the decode, so a late decode still lands on the video's clock.
     const t = this.video.currentTime;
-    const end = Math.min(item.end, this.plan.clipEnd);
-    if (end <= t) return;
-    const offset = Math.max(0, t - item.start);
-    const length = Math.min(end - Math.max(item.start, t), buffer.duration - offset);
-    if (length <= 0) return;
-    const node = ctx.createBufferSource();
-    node.buffer = buffer;
-    const gain = ctx.createGain();
-    gain.gain.value = item.volume;
-    node.connect(gain).connect(this.bus);
-    node.onended = () => {
-      this.live.delete(node);
-      gain.disconnect();
-    };
-    this.live.add(node);
-    node.start(ctx.currentTime + Math.max(0, item.start - t), offset, length);
+    // Where each part of the sound plays, in seconds from now: `offset` into the sound, `length` of it.
+    const parts: { delay: number; offset: number; length: number }[] = [];
+    if (this.map) {
+      // A retimed clip plays the sound at normal speed from where its source range plays, once per piece of the range.
+      const now = outputAt(this.map, t);
+      for (const piece of this.map.rangeToOutput(item.start, item.end)) {
+        if (piece.outEnd <= now) continue;
+        const offset = piece.srcStart - item.start + Math.max(0, now - piece.outStart);
+        const length = Math.min(piece.outEnd - Math.max(piece.outStart, now), buffer.duration - offset);
+        if (length > 0) parts.push({ delay: Math.max(0, piece.outStart - now), offset, length });
+      }
+    } else {
+      const end = Math.min(item.end, this.plan.clipEnd);
+      if (end <= t) return;
+      const offset = Math.max(0, t - item.start);
+      const length = Math.min(end - Math.max(item.start, t), buffer.duration - offset);
+      if (length > 0) parts.push({ delay: Math.max(0, item.start - t), offset, length });
+    }
+    for (const { delay, offset, length } of parts) {
+      const node = ctx.createBufferSource();
+      node.buffer = buffer;
+      const gain = ctx.createGain();
+      gain.gain.value = item.volume;
+      node.connect(gain).connect(this.bus);
+      node.onended = () => {
+        this.live.delete(node);
+        gain.disconnect();
+      };
+      this.live.add(node);
+      node.start(ctx.currentTime + delay, offset, length);
+    }
   }
 }

@@ -1,12 +1,24 @@
 import { basename, extname, join } from "node:path";
 
+import {
+  accountStatus,
+  disconnect,
+  finishConnect,
+  isPostPlatform,
+  PLATFORM_LABELS,
+  POST_PLATFORMS,
+  redirectUriFor,
+  saveClientConfig,
+  startConnect,
+  type AccountStatus,
+} from "./core/accounts";
 import { generateEdit } from "./core/autoedit";
 import { BIN, PLATFORM, PORT, projectPaths, VERSION } from "./core/config";
 import { checkDeps } from "./core/doctor";
 import { run } from "./core/exec";
 import { grabJpeg } from "./core/frames";
 import { formatTranscript } from "./core/highlights";
-import { addLibraryItem, listLibrary, removeLibraryItem, renameLibraryItem } from "./core/library";
+import { addLibraryItem, listLibrary, removeLibraryItem, renameLibraryItem, setLibraryMood } from "./core/library";
 import {
   addClip,
   clampFrameTime,
@@ -30,7 +42,12 @@ import {
   type ClipFields,
   type PipelineOptions,
 } from "./core/pipeline";
+import { planClip } from "./core/planner";
+import { postClip } from "./core/post";
 import { describeQa } from "./core/qa";
+import { MAX_REVIEW_ROUNDS, REVIEW_LIMITS, reviewClip } from "./core/review";
+import { addRule } from "./core/rules";
+import { getSettings } from "./core/settings";
 import { runSetup } from "./core/setup";
 import { generateSocial, resolveLanguage } from "./core/social";
 import {
@@ -50,8 +67,11 @@ import { THUMBNAIL_STYLES } from "./shared/thumbnail";
 import {
   STAGE_ORDER,
   type Clip,
+  type ClipPost,
+  type ClipReview,
   type ClipSocial,
   type LoudnessEnvelope,
+  type PostPlatform,
   type Project,
   type StageId,
   type TimelineItem,
@@ -60,6 +80,19 @@ import {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Advanced-only commands answer with the way to turn the feature on, never a generic failure. */
+function requireAdvanced(what: string): void {
+  if (!getSettings().values.advancedMode) {
+    throw new Error(`${what} is part of Advanced mode: turn on the master switch in Settings > Advanced first`);
+  }
+}
+
+function platformArg(value: string | undefined): PostPlatform {
+  if (value === undefined) throw new UsageError(`Missing platform (${POST_PLATFORMS.join(", ")})`);
+  if (!isPostPlatform(value)) throw new UsageError(`Unknown platform "${value}" (${POST_PLATFORMS.join(", ")})`);
+  return value;
 }
 
 const USAGE = `Usage: bun run clip <command> [options]
@@ -88,12 +121,18 @@ const USAGE = `Usage: bun run clip <command> [options]
   clip clips select <id> <clipId,...|all|none>
   clip webcam <id> [--detect | --none | --rect x,y,w,h]
   clip library list                            sounds, stickers and videos shared by every project
-  clip library add <file> [--name N]            upload a file (type from its extension: mp3, wav, ogg, m4a, png, jpg,
-                                               webp, mp4, mov, webm); --name defaults to the file name
+  clip library add <file> [--name N] [--mood <mood>]
+                                               upload a file (type from its extension: mp3, wav, ogg, m4a, png, jpg,
+                                               webp, mp4, mov, webm); --name defaults to the file name;
+                                               --mood tags a sound as a music bed (sneaky, sad, chase, epic, funny,
+                                               calm) and allows the longer music limits
   clip library rm <file>                       delete an upload; refused while a clip or the defaults use it
   clip library rename <file> <name>
   clip timeline <id> <clipId> <timeline.json>  replace the clip's editor timeline (whole ClipTimeline:
-                                               {"items":[...],"teaser":{start,end}|null})
+                                               {"items":[...],"teaser":{start,end}|null,"beats":[...]?});
+                                               items are zoom, shake, flash, look (with the cold/warm grades),
+                                               overlay, sound, music (mood-tagged bed), slowmo and voice;
+                                               optional beats set the output order (from clip plan)
   clip autoedit <id> [--clips a,b|all] [--append]
                                                fill the timeline with the AI edit (highlight model when configured,
                                                else heuristics); default: selected clips. --append keeps the existing
@@ -124,6 +163,19 @@ const USAGE = `Usage: bun run clip <command> [options]
                                                write the Instagram, TikTok and YouTube Shorts post text (caption/title,
                                                description, hashtags) for clips with the highlight AI and store it on
                                                the clip; default: selected clips. Language: the transcript's, or a code like en, id
+  clip plan <id> <clipId>                      Advanced: ask the AI for a story plan (beats and treatments) and
+                                               replace the clip's timeline with it (needs Story plan)
+  clip review <id> <clipId> [--advanced]       Advanced: plan, render, check and critique the clip until it passes
+                                               or the limits are hit (max ${MAX_REVIEW_ROUNDS} rounds); stores clip.review
+  clip post <id> <clipId> --to youtube|instagram|tiktok
+                                               Advanced: upload the current render of a clip that passed the review
+  clip accounts                                Advanced: posting accounts, their state and redirect URIs;
+                                               subcommands: config <platform> --client-id ID --client-secret SECRET
+                                               [--config-id ID] | connect <platform> | disconnect <platform>
+  clip rule add "<complaint>"                  Advanced: turn the QA check a complaint names on or tighten
+                                               its threshold, else save it as guidance for plan and review
+  clip library mood <file> <mood|none>         Advanced: tag a sound as a music bed; moods: sneaky, sad, chase,
+                                               epic, funny, calm. none clears the tag
   clip rm <id>                                 delete the project and its files
   clip version                                 version, platform and where to support the project
 
@@ -351,11 +403,14 @@ function showProject(project: Project): void {
   // QA of the current render only: a cancelled or deleted render can leave an older report behind.
   const qaOf = (clip: Clip) =>
     clip.render.status === "done" && clip.qa?.renderedAt === clip.render.renderedAt ? clip.qa : undefined;
-  // The QA column appears once any clip has been checked, so projects without Advanced mode print as before.
+  // The QA and review columns appear once a clip has been checked or reviewed, so projects without Advanced mode
+  // print as before.
   const showQa = project.clips.some((clip) => qaOf(clip));
+  const showReview = project.clips.some((clip) => currentReview(clip));
   const header = ["ID", "TIME", "LEN", "SCORE", "SEL", "SOURCE", "LAYOUT", "SUBS", "THUMB", "RENDER"];
-  const rows = [[...header, ...(showQa ? ["QA"] : []), "TITLE"]];
+  const rows = [[...header, ...(showQa ? ["QA"] : []), ...(showReview ? ["REVIEW"] : []), "TITLE"]];
   for (const clip of project.clips) {
+    const review = currentReview(clip);
     rows.push([
       clip.id,
       clock(clip),
@@ -368,6 +423,7 @@ function showProject(project: Project): void {
       clip.thumbnail.file ?? "-",
       describeRender(clip, project.id),
       ...(showQa ? [describeQa(qaOf(clip))] : []),
+      ...(showReview ? [review ? describeReview(review) : "-"] : []),
       clip.title,
     ]);
   }
@@ -382,6 +438,30 @@ function showProject(project: Project): void {
     if (!qa || qa.passed) continue;
     console.log(`  quality checks for clip ${clip.id}:`);
     for (const fault of qa.faults) console.log(`    - [${fault.check}] ${fault.detail}`);
+  }
+  const reviewed = project.clips.flatMap((clip) => {
+    const review = currentReview(clip);
+    return review ? [{ clip, review }] : [];
+  });
+  for (const { clip, review } of reviewed) printReview(clip, review);
+  if (reviewed.length > 0) console.log(`  review limits: ${REVIEW_LIMITS}`);
+
+  const posted = project.clips.filter((clip) => (clip.posts ?? []).length > 0);
+  if (posted.length > 0) {
+    console.log("  posts (latest per platform):");
+    for (const clip of posted) {
+      for (const platform of POST_PLATFORMS) {
+        const post = latestPost(clip, platform);
+        if (!post) continue;
+        const extras = [
+          post.privacy ? `privacy ${post.privacy}` : "",
+          post.url ?? "",
+          post.error ? `error: ${post.error}` : "",
+          post.renderedAt === clip.render.renderedAt ? "" : "(older render)",
+        ].filter(Boolean);
+        console.log(`    ${clip.id} ${platform}: ${post.status}${extras.length ? `  ${extras.join("  ")}` : ""}`);
+      }
+    }
   }
 }
 
@@ -452,9 +532,119 @@ function describeTimelineItem(item: TimelineItem): string {
       return `overlay ${item.element.kind === "text" ? item.element.text : item.element.file} (${item.animation})`;
     case "sound":
       return `sound ${item.file} volume ${item.volume}`;
+    case "music":
+      return `music ${item.file} volume ${item.volume}`;
+    case "slowmo":
+      return `slowmo ${item.rate}x`;
     case "voice":
       return `voice ${item.preset}`;
   }
+}
+
+/** The review verdict only describes the current render; an older one is stale and not shown. */
+function currentReview(clip: Clip): ClipReview | undefined {
+  return clip.render.status === "done" && clip.review?.renderedAt === clip.render.renderedAt ? clip.review : undefined;
+}
+
+function describeReview(review: ClipReview): string {
+  if (review.status === "passed") return "passed";
+  return `${review.faults.length} fault${review.faults.length === 1 ? "" : "s"}`;
+}
+
+function latestPost(clip: Clip, platform: PostPlatform): ClipPost | undefined {
+  return (clip.posts ?? []).filter((post) => post.platform === platform).at(-1);
+}
+
+function printReview(clip: Clip, review: ClipReview): void {
+  console.log(
+    `  review ${clip.id}: ${review.status} after ${review.rounds} round(s), ${review.modelCalls} model call(s)`,
+  );
+  for (const fault of review.faults) {
+    const time = fault.time === null ? "" : ` ${formatClock(fault.time)}`;
+    console.log(`    - [${fault.critic}]${time} ${fault.detail}`);
+  }
+}
+
+interface AccountsPayload {
+  accounts: Record<PostPlatform, AccountStatus>;
+  redirectUris: Record<PostPlatform, string>;
+}
+
+function accountsPayload(): AccountsPayload {
+  const redirectUris = {} as Record<PostPlatform, string>;
+  for (const platform of POST_PLATFORMS) redirectUris[platform] = redirectUriFor(platform, PORT);
+  return { accounts: accountStatus(), redirectUris };
+}
+
+function printAccounts(): void {
+  const { accounts, redirectUris } = accountsPayload();
+  const rows = [["PLATFORM", "CONNECTED", "ACCOUNT", "CONFIGURED", "REDIRECT URI"]];
+  for (const platform of POST_PLATFORMS) {
+    const status = accounts[platform];
+    rows.push([
+      platform,
+      status.connected ? "yes" : "no",
+      status.name ?? "-",
+      status.configured ? "yes" : "no",
+      redirectUris[platform],
+    ]);
+  }
+  console.log(table(rows));
+}
+
+/**
+ * Starts `clip accounts connect`: a temporary local listener on the same port the redirect URI names, so the browser
+ * lands on a page instead of a refused connection. With the web app already running, its own Settings > Advanced
+ * does the same job; the bind fails and the message points there.
+ */
+async function connectAccount(platform: PostPlatform): Promise<number> {
+  const label = PLATFORM_LABELS[platform];
+  if (!accountStatus()[platform].configured) {
+    throw new Error(
+      `${label} has no client config yet: clip accounts config ${platform} --client-id ID --client-secret SECRET`,
+    );
+  }
+  const redirectUri = redirectUriFor(platform, PORT);
+  const { url } = startConnect(platform, redirectUri);
+  console.log(`Open this URL in a browser to connect ${label}:\n\n  ${url}\n`);
+  console.error(`Waiting for the redirect to ${redirectUri} (up to 5 minutes)...`);
+  const { promise, resolve } = Promise.withResolvers<{ ok: boolean; message: string }>();
+  let server: Bun.Server<undefined>;
+  try {
+    server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: PORT,
+      async fetch(req) {
+        const requestUrl = new URL(req.url);
+        if (requestUrl.pathname !== `/api/accounts/${platform}/callback`) {
+          return new Response("Not found", { status: 404 });
+        }
+        try {
+          await finishConnect(platform, requestUrl.searchParams, redirectUri);
+          resolve({ ok: true, message: `Connected to ${label}. You can close this tab.` });
+          return new Response(`Connected to ${label}. You can close this tab.`);
+        } catch (error) {
+          resolve({ ok: false, message: errorMessage(error) });
+          return new Response(`Connection failed: ${errorMessage(error)}`, { status: 400 });
+        }
+      },
+    });
+  } catch {
+    throw new Error(
+      `Port ${PORT} is already in use. Connect ${label} from the web app (Settings > Advanced), or stop the server and run this command again. Redirect URI: ${redirectUri}`,
+    );
+  }
+  const timer = setTimeout(() => resolve({ ok: false, message: "Timed out after 5 minutes." }), 5 * 60_000);
+  let outcome: { ok: boolean; message: string };
+  try {
+    outcome = await promise;
+  } finally {
+    clearTimeout(timer);
+    await server.stop(true);
+  }
+  if (json) print({ platform, connected: outcome.ok, message: outcome.message });
+  else console.log(outcome.message);
+  return outcome.ok ? 0 : 1;
 }
 
 const COMMANDS: Record<string, CommandSpec> = {
@@ -860,7 +1050,7 @@ const COMMANDS: Record<string, CommandSpec> = {
   },
 
   "library add": {
-    flags: { name: "value" },
+    flags: { name: "value", mood: "value" },
     args: [1, 1],
     async run([path], flags) {
       const file = Bun.file(path!);
@@ -874,9 +1064,14 @@ const COMMANDS: Record<string, CommandSpec> = {
       }
       const bytes = new Uint8Array(await file.arrayBuffer());
       const fallback = basename(path!, ext).slice(0, LIBRARY_LIMITS.nameLength);
-      const item = await addLibraryItem(bytes, contentType, typeof flags.name === "string" ? flags.name : fallback);
+      const item = await addLibraryItem(
+        bytes,
+        contentType,
+        typeof flags.name === "string" ? flags.name : fallback,
+        typeof flags.mood === "string" ? flags.mood : undefined,
+      );
       if (json) return print(item);
-      console.log(`${item.file}  ${item.kind}  ${item.name}`);
+      console.log(`${item.file}  ${item.kind}  ${item.name}${item.mood ? `  ${item.mood}` : ""}`);
     },
   },
 
@@ -897,6 +1092,17 @@ const COMMANDS: Record<string, CommandSpec> = {
       const item = await renameLibraryItem(file!, name!);
       if (json) return print(item);
       console.log(`${item.file}  ${item.name}`);
+    },
+  },
+
+  "library mood": {
+    flags: {},
+    args: [2, 2],
+    async run([file, mood]) {
+      requireAdvanced("Music moods");
+      const item = await setLibraryMood(file!, mood === "none" ? null : mood);
+      if (json) return print(item);
+      console.log(`${item.file}  ${item.mood ?? "no mood"}  ${item.name}`);
     },
   },
 
@@ -944,6 +1150,105 @@ const COMMANDS: Record<string, CommandSpec> = {
       if (json) return print(summary);
       for (const entry of summary) {
         console.log(`${entry.clipId}: ${entry.items} item(s)${entry.teaser ? ", teaser" : ""}`);
+      }
+    },
+  },
+
+  plan: {
+    flags: {},
+    args: [2, 2],
+    async run([id, clipId]) {
+      if (!json) process.stderr.write(`Planning clip ${clipId}...\n`);
+      const { project, modelCalls } = await planClip(id!, clipId!, { signal: abort.signal });
+      const clip = project.clips.find((candidate) => candidate.id === clipId);
+      if (!clip) throw new NotFoundError(`Clip not found: ${clipId}`);
+      if (json) return print(project);
+      console.log(
+        `Planned clip ${clip.id}: ${clip.timeline.beats?.length ?? 0} beat(s), ${clip.timeline.items.length} item(s) in ${modelCalls} model call(s)`,
+      );
+      for (const item of clip.timeline.items) {
+        console.log(
+          `  ${item.id.padEnd(12)} ${formatClock(item.start)}-${formatClock(item.end)}  ${describeTimelineItem(item)}`,
+        );
+      }
+    },
+  },
+
+  review: {
+    flags: { advanced: "bool" },
+    args: [2, 2],
+    async run([id, clipId], flags) {
+      if (!json) process.stderr.write(`Reviewing clip ${clipId} (plan, render, critics; may take a while)...\n`);
+      const project = await reviewClip(id!, clipId!, { advanced: flags.advanced === true, signal: abort.signal });
+      if (json) return print(project);
+      const clip = project.clips.find((candidate) => candidate.id === clipId);
+      if (!clip?.review) throw new Error(`The review of clip ${clipId} was not stored: the clip was removed`);
+      printReview(clip, clip.review);
+      console.log(`  review limits: ${REVIEW_LIMITS}`);
+    },
+  },
+
+  post: {
+    flags: { to: "value" },
+    args: [2, 2],
+    async run([id, clipId], flags) {
+      requireAdvanced("Posting");
+      const platform = platformArg(typeof flags.to === "string" ? flags.to : undefined);
+      if (!json) process.stderr.write(`Uploading clip ${clipId} to ${PLATFORM_LABELS[platform]}...\n`);
+      const project = await postClip(id!, clipId!, platform, abort.signal);
+      const clip = project.clips.find((candidate) => candidate.id === clipId);
+      const post = clip ? latestPost(clip, platform) : undefined;
+      if (json) return print({ clip: clipId, platform, post: post ?? null });
+      if (!post) throw new Error(`The upload of clip ${clipId} was not recorded: the clip was removed`);
+      const extras = [post.privacy ? `privacy ${post.privacy}` : "", post.url ?? "", post.error ?? ""].filter(Boolean);
+      console.log(`${clipId} ${platform}: ${post.status}${extras.length ? `  ${extras.join("  ")}` : ""}`);
+      return post.status === "error" ? 1 : 0;
+    },
+  },
+
+  accounts: {
+    flags: { "client-id": "value", "client-secret": "value", "config-id": "value" },
+    args: [0, 2],
+    async run([action, platformText], flags) {
+      requireAdvanced("Posting accounts");
+      if (action === undefined) {
+        if (json) return print(accountsPayload());
+        printAccounts();
+        return;
+      }
+      if (action === "connect") return connectAccount(platformArg(platformText));
+      if (action === "disconnect") {
+        await disconnect(platformArg(platformText));
+      } else if (action === "config") {
+        const platform = platformArg(platformText);
+        if (typeof flags["client-id"] !== "string" || typeof flags["client-secret"] !== "string") {
+          throw new UsageError(
+            "config needs --client-id and --client-secret (pass empty strings to remove the saved client)",
+          );
+        }
+        await saveClientConfig(platform, {
+          clientId: flags["client-id"],
+          clientSecret: flags["client-secret"],
+          ...(typeof flags["config-id"] === "string" ? { configId: flags["config-id"] } : {}),
+        });
+      } else {
+        throw new UsageError(`Unknown accounts subcommand "${action}" (config, connect, disconnect)`);
+      }
+      if (json) return print(accountsPayload());
+      printAccounts();
+    },
+  },
+
+  "rule add": {
+    flags: {},
+    args: [1, 1],
+    async run([complaint]) {
+      const result = await addRule(complaint!, abort.signal);
+      if (json) return print(result);
+      if (result.kind === "check") {
+        console.log(`QA check ${result.check}: ${result.change}  ${result.detail}`);
+      } else {
+        console.log(`Note saved: ${result.line}`);
       }
     },
   },
@@ -1085,7 +1390,8 @@ const COMMANDS: Record<string, CommandSpec> = {
 /** Command groups: `clip <group> <subcommand>`; the subcommand names are only used in error messages. */
 const GROUPS: Record<string, string[]> = {
   clips: ["set", "add", "rm", "select"],
-  library: ["list", "add", "rm", "rename"],
+  library: ["list", "add", "rm", "rename", "mood"],
+  rule: ["add"],
 };
 
 async function main(argv: string[]): Promise<number> {

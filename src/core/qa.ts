@@ -5,10 +5,13 @@
  * `measureQa` takes plain inputs (file, ranges in output time, target) so tests can feed it synthetic clips;
  * `qaClip` builds those inputs from a clip, its timeline and the transcript.
  */
+import { buildCues } from "../shared/captions";
+import { buildMainTimeMap, buildTimeMap, hasRetiming, mapWords, type TimeMap } from "../shared/timemap";
 import type { ClipQa, ClipSettings, ClipTimeline, QaCheck, Word } from "../shared/types";
 import { BIN } from "./config";
 import { run } from "./exec";
-import { probeMedia, requireLibraryFile, teaserRange } from "./fx";
+import { probeMedia, requireLibraryFile } from "./fx";
+import { qaRules } from "./rules";
 
 export interface TimeRange {
   start: number;
@@ -59,48 +62,29 @@ const JOIN_PAD = 0.15;
 const SPEECH_GAP = 0.4;
 /** A flash fault this close to a black run is the same event. */
 const SAME_EVENT = 0.1;
-
-// ---------------------------------------------------------------------------------------------
-// Time mapping: source time -> output time
-// ---------------------------------------------------------------------------------------------
-
-/**
- * How the output file is put together (see assembleBookends in fx.ts): intro, teaser, clip, outro, back to back.
- * The teaser is a copy of a range of the clip, so a source moment inside it plays twice.
- */
-export interface OutputLayout {
-  /** Seconds of intro video; 0 = none. */
-  intro: number;
-  /** Teaser as a range of the clip, seconds from the clip start; null = none. */
-  teaser: { start: number; length: number } | null;
-  /** Seconds of the clip pass. */
-  main: number;
-  /** Seconds of outro video; 0 = none. */
-  outro: number;
-}
-
-/**
- * Where a source-time range sits in the output file: once in the clip segment, and once more in the teaser
- * segment when it overlaps the teaser. Ranges are clipped to the clip; ranges outside it map to nothing.
- */
-export function toOutput(layout: OutputLayout, clipStart: number, range: TimeRange): TimeRange[] {
-  const a = Math.max(0, range.start - clipStart);
-  const b = Math.min(layout.main, range.end - clipStart);
-  if (b - a <= 1e-3) return [];
-  const { intro, teaser } = layout;
-  const mainOffset = intro + (teaser?.length ?? 0);
-  const mapped = [{ start: mainOffset + a, end: mainOffset + b }];
-  if (teaser) {
-    const from = Math.max(a, teaser.start);
-    const to = Math.min(b, teaser.start + teaser.length);
-    if (to - from > 1e-3) mapped.unshift({ start: intro + from - teaser.start, end: intro + to - teaser.start });
-  }
-  return mapped;
-}
+/** A caption cue may start this many seconds away from speech energy (caption-sync check). */
+const CAPTION_ONSET_TOLERANCE = 0.25;
 
 const overlaps = (a: TimeRange, b: TimeRange) => a.start < b.end && b.start < a.end;
 const within = (t: number, ranges: TimeRange[]) => ranges.some((range) => t >= range.start && t <= range.end);
 const pad = (range: TimeRange, by: number): TimeRange => ({ start: range.start - by, end: range.end + by });
+
+/** Effective thresholds for one measurement: the rules override when set, the constant otherwise. */
+interface QaValues {
+  flashMinDiff: number;
+  flashPairRatio: number;
+  blackMinSeconds: number;
+  freezeMinSeconds: number;
+  loudnessTolerance: number;
+  truePeakLimit: number;
+  soundOverVoiceLu: number;
+  captionOnsetTolerance: number;
+}
+
+interface QaOptions {
+  disabled: string[];
+  values: QaValues;
+}
 
 // ---------------------------------------------------------------------------------------------
 // ffmpeg metadata
@@ -148,12 +132,17 @@ async function printMetadata(
 // ---------------------------------------------------------------------------------------------
 
 /** Start times of one-frame flashes: the picture jumps away for exactly one frame and comes back. */
-export function findFlashes(frames: { time: number; diff: number }[]): number[] {
+export function findFlashes(
+  frames: { time: number; diff: number }[],
+  limits: { minDiff?: number; pairRatio?: number } = {},
+): number[] {
+  const minDiff = limits.minDiff ?? FLASH_MIN_DIFF;
+  const pairRatio = limits.pairRatio ?? FLASH_PAIR_RATIO;
   const times: number[] = [];
   for (let i = 1; i + 2 < frames.length; i++) {
     const a = frames[i]!.diff;
     const b = frames[i + 1]!.diff;
-    if (a < FLASH_MIN_DIFF || b < a * FLASH_PAIR_RATIO) continue;
+    if (a < minDiff || b < a * pairRatio) continue;
     const calm = Math.min(a, b) * FLASH_CALM_RATIO;
     if (frames[i - 1]!.diff > calm || frames[i + 2]!.diff > calm) continue;
     times.push(frames[i]!.time);
@@ -188,51 +177,63 @@ async function pictureFaults(
   path: string,
   bookends: TimeRange[],
   intended: TimeRange[],
+  options: QaOptions,
   signal?: AbortSignal,
 ): Promise<Fault[]> {
-  const frames = await printMetadata(
-    path,
-    "video",
-    `scale=${ANALYSIS_WIDTH}:-2:flags=area,scdet,blackdetect=d=${BLACK_MIN_SECONDS},` +
-      `freezedetect=n=${FREEZE_NOISE}:d=${FREEZE_MIN_SECONDS},metadata=mode=print:file=-`,
-    signal,
-  );
+  const flash = !options.disabled.includes("flash");
+  const black = !options.disabled.includes("black");
+  const frozen = !options.disabled.includes("frozen");
+  if (!flash && !black && !frozen) return [];
+
+  const filters = [`scale=${ANALYSIS_WIDTH}:-2:flags=area`];
+  if (flash) filters.push("scdet");
+  if (black) filters.push(`blackdetect=d=${options.values.blackMinSeconds}`);
+  if (frozen) filters.push(`freezedetect=n=${FREEZE_NOISE}:d=${options.values.freezeMinSeconds}`);
+  filters.push("metadata=mode=print:file=-");
+  const frames = await printMetadata(path, "video", filters.join(","), signal);
   const faults: Fault[] = [];
 
-  const blacks = runsOf(frames, "lavfi.black_start", "lavfi.black_end").filter(
-    (black) => !bookends.some((b) => overlaps(black, b)),
-  );
+  const blacks = black
+    ? runsOf(frames, "lavfi.black_start", "lavfi.black_end").filter(
+        (blackRun) => !bookends.some((b) => overlaps(blackRun, b)),
+      )
+    : [];
   const unintended = (t: number) => !within(t, intended) && !within(t, bookends);
-  for (const black of blacks) {
-    if (!unintended(black.start)) continue;
+  for (const blackRun of blacks) {
+    if (!unintended(blackRun.start)) continue;
     faults.push({
       check: "black",
-      time: black.start,
-      detail: `black picture for ${seconds(black.end - black.start)} at ${seconds(black.start)}`,
+      time: blackRun.start,
+      detail: `black picture for ${seconds(blackRun.end - blackRun.start)} at ${seconds(blackRun.start)}`,
     });
   }
 
-  const diffs = frames
-    .filter((frame) => frame.values.has("lavfi.scd.mafd"))
-    .map((frame) => ({ time: frame.time, diff: frame.values.get("lavfi.scd.mafd")! }));
-  for (const time of findFlashes(diffs)) {
-    // A one-frame black insert is both a flash and a black run: report it once, as black.
-    if (
-      !unintended(time) ||
-      blacks.some((black) => time >= black.start - SAME_EVENT && time <= black.end + SAME_EVENT)
-    ) {
-      continue;
+  if (flash) {
+    const diffs = frames
+      .filter((frame) => frame.values.has("lavfi.scd.mafd"))
+      .map((frame) => ({ time: frame.time, diff: frame.values.get("lavfi.scd.mafd")! }));
+    const limits = { minDiff: options.values.flashMinDiff, pairRatio: options.values.flashPairRatio };
+    for (const time of findFlashes(diffs, limits)) {
+      // A one-frame black insert is both a flash and a black run: report it once, as black.
+      if (
+        !unintended(time) ||
+        blacks.some((blackRun) => time >= blackRun.start - SAME_EVENT && time <= blackRun.end + SAME_EVENT)
+      ) {
+        continue;
+      }
+      faults.push({ check: "flash", time, detail: `one-frame flash at ${seconds(time)}` });
     }
-    faults.push({ check: "flash", time, detail: `one-frame flash at ${seconds(time)}` });
   }
 
-  for (const freeze of runsOf(frames, "lavfi.freezedetect.freeze_start", "lavfi.freezedetect.freeze_end")) {
-    if (bookends.some((b) => overlaps(freeze, b))) continue;
-    faults.push({
-      check: "frozen",
-      time: freeze.start,
-      detail: `picture frozen for ${seconds(freeze.end - freeze.start)} at ${seconds(freeze.start)}`,
-    });
+  if (frozen) {
+    for (const freeze of runsOf(frames, "lavfi.freezedetect.freeze_start", "lavfi.freezedetect.freeze_end")) {
+      if (bookends.some((b) => overlaps(freeze, b))) continue;
+      faults.push({
+        check: "frozen",
+        time: freeze.start,
+        detail: `picture frozen for ${seconds(freeze.end - freeze.start)} at ${seconds(freeze.start)}`,
+      });
+    }
   }
   return faults;
 }
@@ -259,7 +260,12 @@ const median = (values: number[]) => {
  * the speech it covers is more than SOUND_OVER_VOICE_LU above that. Without enough plain speech there is no
  * reference and nothing is reported.
  */
-export function soundOverVoiceFaults(samples: Momentary[], speech: TimeRange[], effects: TimeRange[]): Fault[] {
+export function soundOverVoiceFaults(
+  samples: Momentary[],
+  speech: TimeRange[],
+  effects: TimeRange[],
+  limit = SOUND_OVER_VOICE_LU,
+): Fault[] {
   const half = MOMENTARY_WINDOW / 2;
   const touched = effects.map((range) => pad(range, half));
   const reference = samples
@@ -285,7 +291,7 @@ export function soundOverVoiceFaults(samples: Momentary[], speech: TimeRange[], 
       .map((s) => s.level);
     if (levels.length === 0) continue;
     const loudest = Math.max(...levels);
-    if (loudest - speechLevel <= SOUND_OVER_VOICE_LU) continue;
+    if (loudest - speechLevel <= limit) continue;
     faults.push({
       check: "soundOverVoice",
       time: effect.start,
@@ -297,11 +303,40 @@ export function soundOverVoiceFaults(samples: Momentary[], speech: TimeRange[], 
   return faults;
 }
 
+/**
+ * Caption cues must land on audible speech: a cue whose start has no momentary loudness above the silence gate
+ * within CAPTION_ONSET_TOLERANCE seconds is late or early. Captions are checked off by default (rules).
+ */
+export function captionSyncFaults(
+  samples: Momentary[],
+  starts: number[],
+  tolerance = CAPTION_ONSET_TOLERANCE,
+): Fault[] {
+  const faults: Fault[] = [];
+  for (const start of starts) {
+    const audible = samples.some(
+      (sample) => sample.level > SILENCE_LUFS && Math.abs(sample.center - start) <= tolerance,
+    );
+    if (audible) continue;
+    faults.push({
+      check: "captionSync",
+      time: start,
+      detail: `caption at ${seconds(start)} starts without speech energy`,
+    });
+  }
+  return faults;
+}
+
+interface SoundOptions extends QaOptions {
+  captionStarts: number[];
+}
+
 async function soundFaults(
   path: string,
   speech: TimeRange[],
   effects: TimeRange[],
   target: number,
+  options: SoundOptions,
   signal?: AbortSignal,
 ): Promise<{ faults: Fault[]; loudness: number | null; truePeak: number | null }> {
   const frames = await printMetadata(
@@ -316,22 +351,25 @@ async function soundFaults(
   const loudness = integrated !== undefined && integrated > SILENCE_LUFS ? integrated : null;
   const truePeak = peak > 0 ? 20 * Math.log10(peak) : null;
 
-  if (loudness === null) {
-    faults.push({ check: "loudness", time: null, detail: "the audio is silent" });
-    return { faults, loudness, truePeak };
+  const loudnessOn = !options.disabled.includes("loudness");
+  if (loudnessOn) {
+    if (loudness === null) {
+      faults.push({ check: "loudness", time: null, detail: "the audio is silent" });
+    } else if (Math.abs(loudness - target) > options.values.loudnessTolerance) {
+      faults.push({
+        check: "loudness",
+        time: null,
+        detail:
+          `integrated loudness ${loudness.toFixed(1)} LUFS, target ${target} LUFS ` +
+          `(±${options.values.loudnessTolerance} LU)`,
+      });
+    }
   }
-  if (Math.abs(loudness - target) > LOUDNESS_TOLERANCE) {
-    faults.push({
-      check: "loudness",
-      time: null,
-      detail: `integrated loudness ${loudness.toFixed(1)} LUFS, target ${target} LUFS (±${LOUDNESS_TOLERANCE} LU)`,
-    });
-  }
-  if (truePeak !== null && truePeak > TRUE_PEAK_LIMIT) {
+  if (!options.disabled.includes("truePeak") && truePeak !== null && truePeak > options.values.truePeakLimit) {
     faults.push({
       check: "truePeak",
       time: null,
-      detail: `true peak ${truePeak.toFixed(1)} dBTP, above ${TRUE_PEAK_LIMIT} dBTP`,
+      detail: `true peak ${truePeak.toFixed(1)} dBTP, above ${options.values.truePeakLimit} dBTP`,
     });
   }
 
@@ -342,7 +380,12 @@ async function soundFaults(
       center: frame.time + EBUR_FRAME - MOMENTARY_WINDOW / 2,
       level: frame.values.get("lavfi.r128.M")!,
     }));
-  faults.push(...soundOverVoiceFaults(samples, speech, effects));
+  if (!options.disabled.includes("soundOverVoice")) {
+    faults.push(...soundOverVoiceFaults(samples, speech, effects, options.values.soundOverVoiceLu));
+  }
+  if (!options.disabled.includes("captionSync")) {
+    faults.push(...captionSyncFaults(samples, options.captionStarts, options.values.captionOnsetTolerance));
+  }
   return { faults, loudness, truePeak };
 }
 
@@ -361,6 +404,8 @@ export interface QaMeasureInput {
   speech: TimeRange[];
   /** Output-time ranges where a library sound or a voice effect plays. */
   effects: TimeRange[];
+  /** Output-time starts of the caption cues (the caption-sync check is off by default). */
+  captionStarts?: number[];
   /** Loudness target, LUFS. */
   target: number;
 }
@@ -373,16 +418,37 @@ export interface QaMeasurement {
   truePeak: number | null;
 }
 
-const FAULT_ORDER: QaCheck[] = ["flash", "black", "frozen", "loudness", "truePeak", "soundOverVoice"];
+const FAULT_ORDER: QaCheck[] = ["flash", "black", "frozen", "loudness", "truePeak", "soundOverVoice", "captionSync"];
 
 /** Measures a rendered file. A file without an audio track skips the sound checks. */
 export async function measureQa(input: QaMeasureInput, signal?: AbortSignal): Promise<QaMeasurement> {
+  const rules = qaRules();
+  const options: QaOptions = {
+    disabled: rules.disabled,
+    values: {
+      flashMinDiff: rules.thresholds.FLASH_MIN_DIFF ?? FLASH_MIN_DIFF,
+      flashPairRatio: rules.thresholds.FLASH_PAIR_RATIO ?? FLASH_PAIR_RATIO,
+      blackMinSeconds: rules.thresholds.BLACK_MIN_SECONDS ?? BLACK_MIN_SECONDS,
+      freezeMinSeconds: rules.thresholds.FREEZE_MIN_SECONDS ?? FREEZE_MIN_SECONDS,
+      loudnessTolerance: rules.thresholds.LOUDNESS_TOLERANCE ?? LOUDNESS_TOLERANCE,
+      truePeakLimit: rules.thresholds.TRUE_PEAK_LIMIT ?? TRUE_PEAK_LIMIT,
+      soundOverVoiceLu: rules.thresholds.SOUND_OVER_VOICE_LU ?? SOUND_OVER_VOICE_LU,
+      captionOnsetTolerance: rules.thresholds.CAPTION_ONSET_TOLERANCE ?? CAPTION_ONSET_TOLERANCE,
+    },
+  };
   const [{ hasAudio }, picture] = await Promise.all([
     probeMedia(input.path),
-    pictureFaults(input.path, input.bookends, input.intended, signal),
+    pictureFaults(input.path, input.bookends, input.intended, options, signal),
   ]);
   const sound = hasAudio
-    ? await soundFaults(input.path, input.speech, input.effects, input.target, signal)
+    ? await soundFaults(
+        input.path,
+        input.speech,
+        input.effects,
+        input.target,
+        { ...options, captionStarts: input.captionStarts ?? [] },
+        signal,
+      )
     : { faults: [], loudness: null, truePeak: null };
   const faults = [...picture, ...sound.faults].toSorted(
     (a, b) =>
@@ -406,13 +472,39 @@ function speechRanges(words: Word[], clip: TimeRange): TimeRange[] {
 export interface QaClipInput {
   /** The rendered file. */
   path: string;
-  clip: { start: number; end: number; timeline: ClipTimeline; settings: Pick<ClipSettings, "intro" | "outro"> };
+  clip: {
+    start: number;
+    end: number;
+    timeline: ClipTimeline;
+    /** Subtitles and their style are optional so callers that do not check captions stay unchanged. */
+    settings: Pick<ClipSettings, "intro" | "outro"> & Partial<Pick<ClipSettings, "subtitles" | "captionStyle">>;
+  };
   /** Words of the whole transcript (source time). */
   words: Word[];
   libraryDir: string;
   target: number;
   /** ClipRender.renderedAt of the file. */
   renderedAt: string;
+}
+
+/** Output starts of the caption cues, mapped the way render.ts burns them (main pass, after intro and teaser). */
+function captionStartsOf(clip: QaClipInput["clip"], words: Word[], map: TimeMap): number[] {
+  const { subtitles, captionStyle } = clip.settings;
+  if (!subtitles || !captionStyle) return [];
+  const timed = { start: clip.start, end: clip.end, timeline: clip.timeline };
+  const main = buildMainTimeMap(timed);
+  const cues = hasRetiming(timed)
+    ? buildCues(mapWords(words, main), 0, main.duration, captionStyle)
+    : buildCues(words, clip.start, clip.end, captionStyle);
+  const starts = new Set<number>();
+  for (const cue of cues) {
+    const source = main.toSource(cue.start);
+    if (source === null) continue;
+    // The teaser and the main pass both hold this source moment; the last is the main pass, where cues are burned.
+    const output = map.toOutput(source).at(-1);
+    if (output !== undefined) starts.add(Math.round(output * 1000) / 1000);
+  }
+  return [...starts].toSorted((a, b) => a - b);
 }
 
 /**
@@ -428,21 +520,22 @@ export async function qaClip(input: QaClipInput, signal?: AbortSignal): Promise<
   const outroLength = outro
     ? (await probeMedia(await requireLibraryFile(input.libraryDir, outro, "The outro"))).duration
     : 0;
-  const layout: OutputLayout = {
-    intro: introLength,
-    teaser: teaserRange(clip.timeline, clip),
-    main: clip.end - clip.start,
-    outro: outroLength,
-  };
-  const total = layout.intro + (layout.teaser?.length ?? 0) + layout.main + layout.outro;
-  const mapped = (ranges: TimeRange[]) => ranges.flatMap((range) => toOutput(layout, clip.start, range));
+  const map = buildTimeMap(clip, { introDuration: introLength, outroDuration: outroLength });
+  const total = map.duration;
+  const mapped = (ranges: TimeRange[]) =>
+    ranges.flatMap((range) =>
+      map.rangeToOutput(range.start, range.end).map((piece) => ({ start: piece.outStart, end: piece.outEnd })),
+    );
 
   const bookends: TimeRange[] = [];
-  if (layout.intro > 0) bookends.push({ start: 0, end: layout.intro });
-  if (layout.outro > 0) bookends.push({ start: total - layout.outro, end: total });
-  const joins = [layout.intro, layout.intro + (layout.teaser?.length ?? 0), total - layout.outro].filter(
-    (t) => t > 0 && t < total,
-  );
+  if (introLength > 0) bookends.push({ start: 0, end: introLength });
+  if (outroLength > 0) bookends.push({ start: total - outroLength, end: total });
+  // Joins: where intro, teaser copy and clip meet, the outro starts, and every cut between beats (a speed change
+  // inside one take is not a cut).
+  const cuts = map.segments.filter((s, i) => i > 0 && Math.abs(map.segments[i - 1]!.srcEnd - s.srcStart) > 1e-3);
+  const joins = [introLength, ...cuts.map((s) => s.outStart), total - outroLength]
+    .filter((t) => t > 0 && t < total)
+    .filter((t, i, all) => all.indexOf(t) === i);
   const items = clip.timeline.items;
   const intended = [
     ...joins.map((t) => ({ start: t - JOIN_PAD, end: t + JOIN_PAD })),
@@ -450,6 +543,7 @@ export async function qaClip(input: QaClipInput, signal?: AbortSignal): Promise<
       pad(range, INTENDED_PAD),
     ),
   ];
+  // Music beds are ducked under the clip audio by construction, so they are not "sound over voice" candidates.
   const effects = mapped(items.filter((item) => item.kind === "sound" || item.kind === "voice"));
 
   const measured = await measureQa(
@@ -459,6 +553,7 @@ export async function qaClip(input: QaClipInput, signal?: AbortSignal): Promise<
       intended,
       speech: mapped(speechRanges(input.words, clip)),
       effects,
+      captionStarts: captionStartsOf(clip, input.words, map),
       target: input.target,
     },
     signal,

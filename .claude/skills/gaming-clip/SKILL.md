@@ -203,6 +203,7 @@ inventing one:
 ```bash
 bun run clip library list
 bun run clip library add vine-boom.mp3 --name "vine boom"   # type from the extension
+bun run clip library add tension.mp3 --mood chase            # music bed: longer/bigger limits
 bun run clip library rename <file> "bruh"
 bun run clip library rm <file>                              # refused while a clip uses it
 ```
@@ -215,11 +216,14 @@ bun run clip settings <id> --clips <clipId> --intro <library video> --outro none
 ```
 
 `timeline.json` is the whole `{"items":[...],"teaser":{start,end}|null}`: items are `zoom`
-(scale 1.05-3, x/y 0..1, ease punch|smooth), `shake`, `flash`, `look` (deepfry|bw|blur),
-`overlay` (watermark-shaped `element`, animation pop|shake|slide|none), `sound` (library file,
-volume 0..2) and `voice` (earrape|bass|chipmunk|deep|echo|robot). Zooms must not overlap, a sound
-cannot be longer than its file, and the teaser must lie inside the clip. The server is the
-authority: it rejects bad timelines with a 400 and names the field.
+(scale 1.05-3, x/y 0..1, ease punch|smooth|slow), `shake`, `flash`, `look` (deepfry|bw|blur, plus
+the Advanced cold and warm grades), `overlay` (watermark-shaped `element`, animation
+pop|shake|slide|none), `sound` (library file, volume 0..2), `music` (a library sound tagged with a
+mood, ducked under voices, volume 0..2), `slowmo` (rate 0.25-0.9; lengthens the output) and `voice`
+(earrape|bass|chipmunk|deep|echo|robot). Zooms must not overlap, a sound cannot be longer than its
+file, and the teaser must lie inside the clip. A `beats` array added by the story plan sets the
+output order; leave it out to keep source order. The server is the authority: it rejects bad
+timelines with a 400 and names the field.
 
 Let the AI edit compose it when the user does not care about individual effects:
 
@@ -274,6 +278,96 @@ the switch off nothing changes. Do not turn it on for the user unless they ask.
 - Read the result with `bun run clip show <id>`: a QA column (`ok`, `3 faults`, `-` = never checked)
   and one `[check] detail` line per fault; `--json` has it in `.clips[].qa`. A fault is a pointer to look
   at that moment of the render, not a verdict. If a check could not run, the project warning says so.
+
+### Speakers (`advSpeakers`: off | local | elevenlabs)
+
+- `local` runs the sherpa-onnx diarizer on this computer. The models download with `bun run setup`
+  (only when this mode is already chosen) or from Settings > Advanced; `GET /api/settings/speaker-models`
+  reports the state and `POST /api/settings/speaker-models/download` starts it. `clip doctor` lists them
+  once the mode is local.
+- `elevenlabs` replaces the whisper transcript with ElevenLabs speech-to-text (speaker labels and
+  word times). Needs `ELEVENLABS_API_KEY` or the key field in Settings > Advanced;
+  `GCLIP_ELEVENLABS_URL` overrides the service address. Nothing else changes in the pipeline.
+- Words get `speaker`; captions draw other voices in a second colour. The streamer is the speaker
+  whose mouth moves in the webcam rectangle. When that cannot be measured, the person with the most
+  talk time is used and the project gets a warning.
+- The local diarizer tends to over-split game audio (effects, overlapping voices). Check the captions
+  and labels before rendering; do not present speaker attribution as certain.
+
+### Story plan (`advStoryPlan`, needs the Highlight AI)
+
+```bash
+bun run clip library add chase-bed.mp3 --name "chase bed"
+bun run clip library mood <file> epic             # sneaky, sad, chase, epic, funny, calm; none clears
+bun run clip plan <id> <clipId>                   # replaces the clip's timeline with the plan
+```
+
+The AI returns story beats (cold open, setup, build, payoff, reaction, outro) with one treatment
+each; the compiler turns them into ordinary timeline items (`music`, `slowmo`, `zoom`, grades,
+shakes, flashes, banners). Beats drive output order. The editor still shows every item, so the user
+can change them. `clip plan` needs a transcript, the source downloaded, and an AI; it replaces the
+earlier items and teaser (the plan owns the edit). Music beds come only from library sounds tagged
+with a mood.
+
+### Review (`advReview`, needs the Highlight AI)
+
+```bash
+bun run clip review <id> <clipId>            # or --advanced to force the switch for this run
+bun run clip review <id> <clipId> --json     # clip.review after the loop
+```
+
+The loop plans when needed, renders, runs the quality checks, then asks three critics (story,
+captions, technical) and a judge, giving faults back to the planner. It stops on a pass, after 3
+rounds, or when the faults stop falling; each round costs up to 4 model calls. `clip show` adds a
+REVIEW column and a block with rounds, model calls and faults; a clip that never passes stays
+"needs-review" and is never discarded. `POST /api/projects/<id>/clips/<clipId>/review` queues the same
+loop in the server and answers 202; cancel with `POST /api/projects/<id>/review/cancel`.
+
+**Limits to state to the user:** the critics cannot hear the mix (music, effects, voice levels) and
+cannot see motion between sampled frames. Only the measured quality checks cover those. A pass is not
+a promise about sound balance or fast action.
+
+### Rules (`advRules`)
+
+```bash
+bun run clip rule add "the flashes hurt my eyes"
+bun run clip rule add "keep the funny reaction a beat longer"
+```
+
+A complaint that names a registered quality check turns that check on or tightens its threshold
+(written to `<workspace>/rules.json`); anything else is appended as one guidance line (`advRules`)
+that the planner and critics see. With no AI configured a keyword match is used. Rules belong to
+Advanced mode and refuse to run while it is off.
+
+### Posting (phase 6, needs the review to have passed)
+
+Uploads only on an explicit action (`clip post` or the Post button); nothing in the pipeline starts
+one. A clip can be posted only when `clip.review.status === "passed"` and `clip.review.renderedAt`
+equals `clip.render.renderedAt`; rendering again invalidates the verdict.
+
+```bash
+bun run clip accounts                       # state and the redirect URI to register
+bun run clip accounts config youtube --client-id ID --client-secret SECRET
+bun run clip accounts connect youtube       # consent URL + temporary local callback listener
+bun run clip accounts disconnect youtube
+bun run clip post <id> <clipId> --to youtube   # youtube | instagram | tiktok
+```
+
+**Limits to state to the user:** YouTube commonly forces uploads from an unverified API project to
+**private** (the reported privacy is stored with the post). TikTok receives a **draft** in the inbox,
+so the user opens the app to publish. Instagram needs a professional account linked to a Facebook
+page. Secrets and tokens stay in `<workspace>/accounts.json` (mode `0600`) and are never returned by
+the API. `clip show` lists the latest post per platform.
+
+### Speaker and account settings, environment
+
+| Setting / variable          | Meaning                                                                  |
+| --------------------------- | ------------------------------------------------------------------------ |
+| `advSpeakers`               | `off`, `local` or `elevenlabs` (local models or the hosted service)      |
+| `elevenLabsApiKey`          | ElevenLabs key, also `ELEVENLABS_API_KEY`; never returned to the browser |
+| `GCLIP_ELEVENLABS_URL`      | Override the ElevenLabs base URL (proxy, mock)                           |
+| `advStoryPlan`, `advReview` | Feature switches; both need an AI mode other than off                    |
+| `advRules`                  | Guidance text from `clip rule add`, max 6000 characters                  |
 
 ## Other commands
 

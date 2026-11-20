@@ -1,19 +1,41 @@
 import { mkdir, rename, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 
+import {
+  accountStatus,
+  disconnect,
+  finishConnect,
+  isPostPlatform,
+  PLATFORM_LABELS,
+  POST_PLATFORMS,
+  redirectUriFor,
+  saveClientConfig,
+  startConnect,
+} from "../core/accounts";
 import { generateEdit } from "../core/autoedit";
 import { FONTS_DIR, HOST, MODELS_DIR, PORT, VERSION, WORKSPACE_DIR, projectPaths } from "../core/config";
 import { checkDeps } from "../core/doctor";
 import { grabJpeg } from "../core/frames";
 import {
   cancelAll,
+  cancelPosts,
   cancelProject,
   cancelRenders,
+  cancelReviews,
   enqueuePipeline,
+  enqueuePost,
   enqueueRender,
+  enqueueReview,
   recoverInterrupted,
 } from "../core/jobs";
-import { addLibraryItem, libraryPath, listLibrary, removeLibraryItem, renameLibraryItem } from "../core/library";
+import {
+  addLibraryItem,
+  libraryPath,
+  listLibrary,
+  removeLibraryItem,
+  renameLibraryItem,
+  setLibraryMood,
+} from "../core/library";
 import { testLlm } from "../core/llm";
 import {
   addAsset,
@@ -32,8 +54,10 @@ import {
   removeClip,
   thumbnailCandidates,
 } from "../core/pipeline";
+import { planClip } from "../core/planner";
 import { revealInFileManager } from "../core/reveal";
-import { llmConfigured, publicSettings, updateSettings } from "../core/settings";
+import { addRule } from "../core/rules";
+import { advancedOn, getSettings, llmConfigured, publicSettings, updateSettings } from "../core/settings";
 import { generateSocial } from "../core/social";
 import {
   ConflictError,
@@ -46,9 +70,21 @@ import {
   subscribe,
   ValidationError,
 } from "../core/store";
-import { listWhisperModels, startWhisperDownload } from "../core/whisper-models";
+import {
+  listWhisperModels,
+  speakerModelStatus,
+  startSpeakerModelDownload,
+  startWhisperDownload,
+} from "../core/whisper-models";
 import { LIBRARY_LIMITS, LIBRARY_TYPES } from "../shared/library";
-import { STAGE_ORDER, type Project, type SourceMeta, type StageId } from "../shared/types";
+import {
+  MUSIC_MOODS,
+  STAGE_ORDER,
+  type PostPlatform,
+  type Project,
+  type SourceMeta,
+  type StageId,
+} from "../shared/types";
 import index from "../web/index.html";
 
 const EVENT_MIN_INTERVAL_MS = 200;
@@ -100,7 +136,7 @@ function rejectUnsafe(req: Request, bodyType: RegExp, label: string): Response |
   }
   const hasBody = req.headers.has("transfer-encoding") || Number(req.headers.get("content-length") ?? 0) > 0;
   if (
-    (req.method === "POST" || req.method === "PATCH") &&
+    (req.method === "POST" || req.method === "PATCH" || req.method === "PUT") &&
     hasBody &&
     !bodyType.test(req.headers.get("content-type") ?? "")
   ) {
@@ -316,6 +352,66 @@ function settingsResponse(port: number | undefined): Response {
   });
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Advanced-only routes answer 400 with the way to turn the feature on, never a generic error. */
+function requireAdvancedMode(what: string): void {
+  if (!getSettings().values.advancedMode) {
+    throw new ValidationError(
+      `${what} is part of Advanced mode: turn on the master switch in Settings > Advanced first`,
+    );
+  }
+}
+
+function postPlatform(value: string): PostPlatform {
+  if (!isPostPlatform(value)) {
+    throw new ValidationError(`Unknown platform "${value}" (${POST_PLATFORMS.join(", ")})`);
+  }
+  return value;
+}
+
+/** Account status and the exact redirect URI each platform must be registered with. Never carries a secret. */
+function accountsResponse(port: number): Response {
+  const redirectUris = {} as Record<PostPlatform, string>;
+  for (const platform of POST_PLATFORMS) redirectUris[platform] = redirectUriFor(platform, port);
+  return Response.json({ accounts: accountStatus(), redirectUris });
+}
+
+const HTML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
+function callbackPage(message: string, status = 200): Response {
+  const body = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>gaming-clip</title></head>
+<body style="font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.5rem">
+<p>${message.replace(/[&<>"']/g, (character) => HTML_ESCAPES[character]!)}</p>
+</body>
+</html>`;
+  return new Response(body, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+    },
+  });
+}
+
+/** The platform redirects the user's browser here; the answer is a page a person reads, not JSON. */
+async function accountsCallback(req: Request & { params: { platform: string } }, port: number): Promise<Response> {
+  const rejected = rejectUnsafe(req, JSON_CONTENT_TYPE, JSON_LABEL);
+  if (rejected) return callbackPage("This request was not allowed.", rejected.status);
+  try {
+    const platform = postPlatform(req.params.platform);
+    await finishConnect(platform, new URL(req.url).searchParams, redirectUriFor(platform, port));
+    return callbackPage(`Connected to ${PLATFORM_LABELS[platform]}. You can close this tab.`);
+  } catch (error) {
+    return callbackPage(`Connection failed: ${errorMessage(error)}`, error instanceof ValidationError ? 400 : 502);
+  }
+}
+
 export async function startServer(port: number = PORT): Promise<Bun.Server<undefined>> {
   await recoverInterrupted();
 
@@ -360,6 +456,72 @@ export async function startServer(port: number = PORT): Promise<Bun.Server<undef
           api(req, async () => {
             await startWhisperDownload(req.params.name);
             return Response.json(await listWhisperModels(), { status: 202 });
+          }),
+      },
+
+      "/api/settings/speaker-models": {
+        GET: (req) => api(req, async () => Response.json(await speakerModelStatus())),
+      },
+
+      "/api/settings/speaker-models/download": {
+        POST: (req) =>
+          api(req, async () => {
+            await startSpeakerModelDownload();
+            return Response.json(await speakerModelStatus(), { status: 202 });
+          }),
+      },
+
+      "/api/accounts": {
+        GET: (req, srv) =>
+          api(req, () => {
+            requireAdvancedMode("Posting accounts");
+            return accountsResponse(srv.port ?? PORT);
+          }),
+      },
+
+      "/api/accounts/:platform/config": {
+        PUT: (req, srv) =>
+          api(req, async () => {
+            requireAdvancedMode("Posting accounts");
+            const platform = postPlatform(req.params.platform);
+            const body = await readBody(req);
+            noUnknownKeys(body, ["clientId", "clientSecret", "configId"]);
+            await saveClientConfig(platform, body);
+            return accountsResponse(srv.port ?? PORT);
+          }),
+      },
+
+      "/api/accounts/:platform/connect": {
+        POST: (req, srv) =>
+          api(req, () => {
+            requireAdvancedMode("Posting accounts");
+            const platform = postPlatform(req.params.platform);
+            return Response.json(startConnect(platform, redirectUriFor(platform, srv.port ?? PORT)));
+          }),
+      },
+
+      "/api/accounts/:platform/callback": {
+        GET: (req, srv) => accountsCallback(req, srv.port ?? PORT),
+      },
+
+      "/api/accounts/:platform": {
+        DELETE: (req, srv) =>
+          api(req, async () => {
+            requireAdvancedMode("Posting accounts");
+            await disconnect(postPlatform(req.params.platform));
+            return accountsResponse(srv.port ?? PORT);
+          }),
+      },
+
+      "/api/rules": {
+        POST: (req) =>
+          api(req, async () => {
+            const body = await readBody(req);
+            noUnknownKeys(body, ["complaint"]);
+            if (typeof body.complaint !== "string" || body.complaint.trim() === "") {
+              throw new ValidationError("complaint must be a non-empty string");
+            }
+            return Response.json(await addRule(body.complaint.trim(), req.signal));
           }),
       },
 
@@ -432,15 +594,21 @@ export async function startServer(port: number = PORT): Promise<Bun.Server<undef
               const contentType = (req.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
               const kind = LIBRARY_TYPES[contentType]?.kind;
               if (!kind) throw new ValidationError(`Content-Type must be one of ${LIBRARY_LABEL}`);
-              const bytes = await readBytes(req, LIBRARY_LIMITS.bytes[kind]);
+              const query = new URL(req.url).searchParams;
+              // A sound uploaded with a mood is a music bed: it may be longer and bigger than a plain sound.
+              const mood = query.get("mood");
+              const bytes = await readBytes(
+                req,
+                mood === null ? LIBRARY_LIMITS.bytes[kind] : LIBRARY_LIMITS.music.bytes,
+              );
               // The browser sends the picked file's name; its known media extension is dropped from the label.
-              const raw = (new URL(req.url).searchParams.get("name") ?? "").trim();
+              const raw = (query.get("name") ?? "").trim();
               const extension = /\.([a-z0-9]{1,5})$/i.exec(raw);
               const known =
                 extension !== null &&
                 Object.values(LIBRARY_TYPES).some((type) => type.ext === `.${extension[1]!.toLowerCase()}`);
               const name = known ? raw.slice(0, extension.index) : raw;
-              return Response.json(await addLibraryItem(bytes, contentType, name), { status: 201 });
+              return Response.json(await addLibraryItem(bytes, contentType, name, mood ?? undefined), { status: 201 });
             },
             LIBRARY_CONTENT_TYPE,
             LIBRARY_LABEL,
@@ -451,9 +619,25 @@ export async function startServer(port: number = PORT): Promise<Bun.Server<undef
         PATCH: (req) =>
           api(req, async () => {
             const body = await readBody(req);
-            noUnknownKeys(body, ["name"]);
-            if (typeof body.name !== "string") throw new ValidationError("name must be a string");
-            return Response.json(await renameLibraryItem(req.params.file, body.name));
+            noUnknownKeys(body, ["name", "mood"]);
+            if (body.name === undefined && body.mood === undefined) {
+              throw new ValidationError("Give a name, a mood, or both");
+            }
+            if (body.mood !== undefined) {
+              requireAdvancedMode("Music moods");
+              const mood = body.mood;
+              if (mood !== null && (typeof mood !== "string" || !(MUSIC_MOODS as readonly string[]).includes(mood))) {
+                throw new ValidationError(`mood must be one of ${MUSIC_MOODS.join(", ")} or null`);
+              }
+            }
+            if (body.name !== undefined && typeof body.name !== "string")
+              throw new ValidationError("name must be a string");
+            // Mood first: it checks the kind and length of the sound, which the new name cannot affect.
+            if (body.mood !== undefined) {
+              const item = await setLibraryMood(req.params.file, body.mood);
+              if (body.name === undefined) return Response.json(item);
+            }
+            return Response.json(await renameLibraryItem(req.params.file, body.name as string));
           }),
         DELETE: (req) =>
           api(req, async () => {
@@ -517,6 +701,46 @@ export async function startServer(port: number = PORT): Promise<Bun.Server<undef
             return Response.json(
               await generateEdit(req.params.id, req.params.clipId, { replace: body.replace }, req.signal),
             );
+          }),
+      },
+
+      "/api/projects/:id/clips/:clipId/plan": {
+        POST: (req) =>
+          api(req, async () => {
+            const body = await readBody(req);
+            noUnknownKeys(body, []);
+            // Synchronous like autoedit: the request holds until the model answered and the timeline is saved.
+            const { project } = await planClip(req.params.id, req.params.clipId, { signal: req.signal });
+            return Response.json(project);
+          }),
+      },
+
+      "/api/projects/:id/clips/:clipId/review": {
+        POST: (req) =>
+          api(req, async () => {
+            // Refuse before queueing: a job that only fails after it started would answer 202 and hide the reason.
+            if (!advancedOn("review")) {
+              throw new ValidationError(
+                "The review needs Advanced mode with the review feature on and an AI set up (Settings > Advanced)",
+              );
+            }
+            const body = await readBody(req);
+            noUnknownKeys(body, []);
+            return Response.json(await enqueueReview(req.params.id, req.params.clipId), { status: 202 });
+          }),
+      },
+
+      "/api/projects/:id/clips/:clipId/post": {
+        POST: (req) =>
+          api(req, async () => {
+            requireAdvancedMode("Posting");
+            const body = await readBody(req);
+            noUnknownKeys(body, ["platform"]);
+            if (typeof body.platform !== "string") {
+              throw new ValidationError(`platform must be one of ${POST_PLATFORMS.join(", ")}`);
+            }
+            const project = await enqueuePost(req.params.id, req.params.clipId, postPlatform(body.platform));
+            return Response.json(project, { status: 202 });
           }),
       },
 
@@ -591,6 +815,24 @@ export async function startServer(port: number = PORT): Promise<Bun.Server<undef
           api(req, async () => {
             await getProject(req.params.id);
             await cancelRenders(req.params.id);
+            return Response.json(await getProject(req.params.id));
+          }),
+      },
+
+      "/api/projects/:id/review/cancel": {
+        POST: (req) =>
+          api(req, async () => {
+            await getProject(req.params.id);
+            await cancelReviews(req.params.id);
+            return Response.json(await getProject(req.params.id));
+          }),
+      },
+
+      "/api/projects/:id/post/cancel": {
+        POST: (req) =>
+          api(req, async () => {
+            await getProject(req.params.id);
+            await cancelPosts(req.params.id);
             return Response.json(await getProject(req.params.id));
           }),
       },

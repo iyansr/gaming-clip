@@ -1,8 +1,8 @@
 import { stat } from "node:fs/promises";
 
-import { whisperModelFile } from "./config";
+import { SPEAKER_MODELS, whisperModelFile } from "./config";
 import { getSettings, WHISPER_MODELS, whisperModelInstalled } from "./settings";
-import { downloadFile } from "./setup";
+import { downloadFile, installSpeakerModels } from "./setup";
 import { ConflictError, listProjects, ValidationError } from "./store";
 
 export interface WhisperModelStatus {
@@ -65,4 +65,55 @@ export async function startWhisperDownload(name: string): Promise<void> {
   downloadFile(url, path, `ggml-${name}.bin`)
     .catch((error: unknown) => failures.set(name, error instanceof Error ? error.message : String(error)))
     .finally(() => downloads.delete(name));
+}
+
+export interface SpeakerModelStatus {
+  /** Both files of the local speaker diarizer are on disk. */
+  installed: boolean;
+  /** Bytes of both files together (what the download adds up to once installed); null until then. */
+  size: number | null;
+  /** Bytes received so far across the file being downloaded; `total` is unknown (0) for the archive. */
+  downloading: { received: number; total: number } | null;
+  /** Why the last download failed, until the next attempt. */
+  error: string | null;
+}
+
+let speakerDownloading = false;
+let speakerFailure: string | null = null;
+
+/** Status of the local speaker diarizer's models (Advanced mode, speakers = local). */
+export async function speakerModelStatus(): Promise<SpeakerModelStatus> {
+  const { segmentation, embedding } = SPEAKER_MODELS;
+  const [segSize, embSize] = await Promise.all([fileSize(segmentation.path), fileSize(embedding.path)]);
+  const installed = (segSize ?? 0) > 0 && (embSize ?? 0) > 0;
+  let downloading: SpeakerModelStatus["downloading"] = null;
+  if (speakerDownloading) {
+    const parts = await Promise.all([
+      fileSize(`${segmentation.path}.staging/segmentation.tar.bz2.part`),
+      fileSize(`${embedding.path}.part`),
+    ]);
+    downloading = { received: parts.reduce<number>((sum, size) => sum + (size ?? 0), 0), total: 0 };
+  }
+  return {
+    installed,
+    size: installed ? (segSize ?? 0) + (embSize ?? 0) : null,
+    downloading,
+    error: speakerFailure,
+  };
+}
+
+/** Starts a background download of the speaker diarizer's models; progress shows in `speakerModelStatus`. */
+export async function startSpeakerModelDownload(): Promise<void> {
+  if (speakerDownloading || downloads.size > 0)
+    throw new ConflictError("Another model is already downloading. Wait for it to finish.");
+  if ((await speakerModelStatus()).installed) throw new ConflictError("The speaker models are already downloaded");
+  speakerFailure = null;
+  speakerDownloading = true;
+  installSpeakerModels(() => {})
+    .catch((error: unknown) => {
+      speakerFailure = error instanceof Error ? error.message : String(error);
+    })
+    .finally(() => {
+      speakerDownloading = false;
+    });
 }

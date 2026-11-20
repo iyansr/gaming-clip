@@ -79,6 +79,28 @@ export const MODELS = {
   },
 };
 
+const SHERPA_RELEASES = "https://github.com/k2-fsa/sherpa-onnx/releases/download";
+
+/**
+ * Models of the local speaker diarizer (Advanced mode, `advSpeakers: "local"`), kept out of `MODELS` because
+ * they are only needed when that feature is on. Both are ONNX files for sherpa-onnx.
+ */
+export const SPEAKER_MODELS = {
+  /** pyannote segmentation 3.0 converted by sherpa-onnx; the release is a .tar.bz2, `member` is the file kept from it. */
+  segmentation: {
+    path: join(MODELS_DIR, "sherpa-pyannote-segmentation-3-0.onnx"),
+    archiveUrl: `${SHERPA_RELEASES}/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2`,
+    archiveSha256: "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488",
+    member: "sherpa-onnx-pyannote-segmentation-3-0/model.onnx",
+  },
+  /** NeMo TitaNet-small speaker embeddings. */
+  embedding: {
+    path: join(MODELS_DIR, "nemo_en_titanet_small.onnx"),
+    url: `${SHERPA_RELEASES}/speaker-recongition-models/nemo_en_titanet_small.onnx`,
+    sha256: "ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e",
+  },
+};
+
 export const PORT = Number(Bun.env.PORT || 4321);
 /**
  * Loopback by default: the API accepts local file paths as project input and serves media,
@@ -98,6 +120,8 @@ export interface ProjectPaths {
   loudness: string;
   /** events.json: impacts, quiet and frozen ranges of the source (Advanced mode, events feature). */
   events: string;
+  /** speakers.json: anonymous speaker turns from the diarizer (Advanced mode, speakers feature). */
+  speakers: string;
   /** clips/: rendered shorts. */
   clipsDir: string;
 }
@@ -112,6 +136,7 @@ export function projectPaths(id: string): ProjectPaths {
     transcript: join(dir, "transcript.json"),
     loudness: join(dir, "loudness.json"),
     events: join(dir, "events.json"),
+    speakers: join(dir, "speakers.json"),
     clipsDir: join(dir, "clips"),
   };
 }

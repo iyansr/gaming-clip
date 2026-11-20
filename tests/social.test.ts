@@ -163,7 +163,7 @@ describe("prompt structure", () => {
     const [system, user] = socialMessages(input, hostile);
     expect(system!.role).toBe("system");
     expect(system!.content).toContain("JSON");
-    const text = user!.content;
+    const text = user!.content as string;
     const guidanceAt = text.indexOf(hostile);
     const formatAt = text.indexOf("Output format. These rules always apply");
     expect(guidanceAt).toBeGreaterThan(-1);

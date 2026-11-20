@@ -281,6 +281,44 @@ export function AiSection({ settings, draft, update, saveFirst, dirty }: Props) 
               modelError(draft.socialModel) && <span className="text-red-300">{modelError(draft.socialModel)}</span>
             }
           />
+          {draft.advancedMode && (
+            <>
+              <TextField
+                label="Story plan: model"
+                value={draft.planModel}
+                onChange={(planModel) => update({ planModel })}
+                placeholder={taskPlaceholder}
+                note={
+                  modelError(draft.planModel) && <span className="text-red-300">{modelError(draft.planModel)}</span>
+                }
+                help="Advanced mode. Should accept images, because the planner looks at frames."
+              />
+              <SelectField
+                label="Story plan: thinking level"
+                value={draft.planEffort}
+                onChange={(planEffort) => update({ planEffort: planEffort as LlmEffort })}
+                options={EFFORT_OPTIONS}
+                help="Higher levels plan better stories but are slower and cost more."
+              />
+              <TextField
+                label="Review: model"
+                value={draft.reviewModel}
+                onChange={(reviewModel) => update({ reviewModel })}
+                placeholder={taskPlaceholder}
+                note={
+                  modelError(draft.reviewModel) && <span className="text-red-300">{modelError(draft.reviewModel)}</span>
+                }
+                help="Advanced mode. Should accept images, because the critics look at frames."
+              />
+              <SelectField
+                label="Review: thinking level"
+                value={draft.reviewEffort}
+                onChange={(reviewEffort) => update({ reviewEffort: reviewEffort as LlmEffort })}
+                options={EFFORT_OPTIONS}
+                help="Each round makes up to 4 calls per clip, so a high level costs more here."
+              />
+            </>
+          )}
         </fieldset>
       )}
 

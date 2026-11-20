@@ -5,10 +5,27 @@ import { basename, join } from "node:path";
 import { loadImage } from "@napi-rs/canvas";
 
 import { CAPTION_FONTS, CAPTION_STYLES } from "../shared/captions";
-import { ITEM_LIMITS, MAX_TIMELINE_ITEMS, overlappingZooms, TEASER_LIMITS, ZOOM_LIMITS } from "../shared/effects";
+import {
+  BEAT_LIMITS,
+  ITEM_LIMITS,
+  MAX_TIMELINE_ITEMS,
+  MUSIC_ITEM_MAX,
+  overlappingBeats,
+  overlappingSlowmos,
+  overlappingZooms,
+  SLOWMO_RATE,
+  TEASER_LIMITS,
+  ZOOM_LIMITS,
+} from "../shared/effects";
 import { defaultCustomLayout } from "../shared/layout";
 import { THUMBNAIL_STYLES } from "../shared/thumbnail";
+import { buildMainTimeMap } from "../shared/timemap";
 import {
+  BEAT_FEELINGS,
+  BEAT_ROLES,
+  BEAT_TREATMENTS,
+  type Beat,
+  type LookId,
   DEFAULT_OPTIONS,
   DEFAULT_THUMBNAIL,
   EMPTY_TIMELINE,
@@ -45,12 +62,13 @@ import { MAX_WATERMARKS } from "../shared/watermark";
 import { loadOrAnalyzeEvents } from "./analyze";
 import { loudnessEnvelope } from "./audio";
 import { LIBRARY_DIR, projectPaths, type ProjectPaths } from "./config";
+import { diarizeAudio, resolveSpeakers, type Turn } from "./diarize";
 import { fetchSource, probeMedia } from "./download";
 import { findHighlights } from "./highlights";
 import { libraryIndexSync, libraryPath } from "./library";
 import { qaClip } from "./qa";
 import { renderClip } from "./render";
-import { advancedLoudnessTarget, advancedOn, getSettings } from "./settings";
+import { advancedLoudnessTarget, advancedOn, advancedSpeakers, getSettings } from "./settings";
 import {
   ConflictError,
   getProject,
@@ -142,6 +160,8 @@ export function clampFrameTime(t: number, duration: number): number {
  */
 export const WARNING_PREFIX = {
   transcribe: "Transcript: ",
+  /** Speaker labels (Advanced mode): set by the transcribe stage, refined by the webcam stage. */
+  speakers: "Speakers: ",
   highlights: "Highlights: ",
   render: "Render: ",
   thumbnail: "Thumbnail: ",
@@ -549,7 +569,8 @@ export function parseSettingsPatch(raw: unknown): Partial<ClipSettings> {
 }
 
 const TIMELINE_ITEM_ID = /^[A-Za-z0-9_-]{1,32}$/;
-const TIMELINE_KINDS = ["zoom", "shake", "flash", "look", "overlay", "sound", "voice"] as const;
+const TIMELINE_KINDS = ["zoom", "shake", "flash", "look", "overlay", "sound", "voice", "music", "slowmo"] as const;
+const LOOKS: readonly LookId[] = ["deepfry", "bw", "blur", "cold", "warm"];
 const ITEM_BASE_KEYS = ["id", "kind", "start", "end"];
 /** Fields each kind adds to the base; everything else in an item is a typo. */
 const ITEM_KEYS: Record<TimelineItem["kind"], string[]> = {
@@ -560,6 +581,8 @@ const ITEM_KEYS: Record<TimelineItem["kind"], string[]> = {
   overlay: ["element", "animation", "overTeaser"],
   sound: ["file", "volume"],
   voice: ["preset", "volume"],
+  music: ["file", "volume"],
+  slowmo: ["rate"],
 };
 
 function finiteNumber(value: unknown, name: string): number {
@@ -579,10 +602,9 @@ function parseTimelineItem(entry: unknown, what: string): TimelineItem {
   const end = finiteNumber(obj.end, `${what}.end`);
   if (end <= start) throw new ValidationError(`${what}.end must be after ${what}.start`);
   const length = end - start;
-  if (length < ITEM_LIMITS.min - EPSILON || length > ITEM_LIMITS.max + EPSILON) {
-    throw new ValidationError(
-      `${what} is ${length.toFixed(2)}s long; items must be ${ITEM_LIMITS.min}-${ITEM_LIMITS.max}s`,
-    );
+  const maxLength = kind === "music" ? MUSIC_ITEM_MAX : ITEM_LIMITS.max;
+  if (length < ITEM_LIMITS.min - EPSILON || length > maxLength + EPSILON) {
+    throw new ValidationError(`${what} is ${length.toFixed(2)}s long; items must be ${ITEM_LIMITS.min}-${maxLength}s`);
   }
   const base = { id: obj.id, start, end };
   switch (kind) {
@@ -590,8 +612,8 @@ function parseTimelineItem(entry: unknown, what: string): TimelineItem {
       const scale = numberInRange(obj.scale, `${what}.scale`, ZOOM_LIMITS.min, ZOOM_LIMITS.max);
       const x = numberInRange(obj.x, `${what}.x`, 0, 1);
       const y = numberInRange(obj.y, `${what}.y`, 0, 1);
-      if (obj.ease !== "punch" && obj.ease !== "smooth")
-        throw new ValidationError(`${what}.ease must be "punch" or "smooth"`);
+      if (obj.ease !== "punch" && obj.ease !== "smooth" && obj.ease !== "slow")
+        throw new ValidationError(`${what}.ease must be "punch", "smooth" or "slow"`);
       return { ...base, kind, scale, x, y, ease: obj.ease };
     }
     case "shake":
@@ -599,9 +621,9 @@ function parseTimelineItem(entry: unknown, what: string): TimelineItem {
     case "flash":
       return { ...base, kind, color: parseColor(obj.color, `${what}.color`) };
     case "look": {
-      if (obj.look !== "deepfry" && obj.look !== "bw" && obj.look !== "blur")
-        throw new ValidationError(`${what}.look must be one of deepfry, bw, blur`);
-      return { ...base, kind, look: obj.look };
+      if (!LOOKS.includes(obj.look as LookId))
+        throw new ValidationError(`${what}.look must be one of ${LOOKS.join(", ")}`);
+      return { ...base, kind, look: obj.look as LookId };
     }
     case "overlay": {
       if (obj.animation !== "pop" && obj.animation !== "shake" && obj.animation !== "slide" && obj.animation !== "none")
@@ -622,6 +644,13 @@ function parseTimelineItem(entry: unknown, what: string): TimelineItem {
         throw new ValidationError(`${what}.file must be a library file name`);
       return { ...base, kind, file: obj.file, volume: numberInRange(obj.volume, `${what}.volume`, 0, 2) };
     }
+    case "music": {
+      if (typeof obj.file !== "string" || obj.file === "" || obj.file.length > 120)
+        throw new ValidationError(`${what}.file must be a library file name`);
+      return { ...base, kind, file: obj.file, volume: numberInRange(obj.volume, `${what}.volume`, 0, 2) };
+    }
+    case "slowmo":
+      return { ...base, kind, rate: numberInRange(obj.rate, `${what}.rate`, SLOWMO_RATE.min, SLOWMO_RATE.max) };
     case "voice": {
       const presets = ["earrape", "bass", "chipmunk", "deep", "echo", "robot"];
       if (typeof obj.preset !== "string" || !presets.includes(obj.preset))
@@ -633,10 +662,37 @@ function parseTimelineItem(entry: unknown, what: string): TimelineItem {
   }
 }
 
+/** One story beat: a source range with one feeling and one treatment, picked from the closed lists. */
+function parseBeat(entry: unknown, what: string): Beat {
+  const obj = asObject(entry, what);
+  rejectUnknownKeys(obj, ["id", "start", "end", "role", "feeling", "treatment"], what);
+  if (typeof obj.id !== "string" || !TIMELINE_ITEM_ID.test(obj.id))
+    throw new ValidationError(`${what}.id must be 1-32 letters, digits, "_" or "-"`);
+  const start = finiteNumber(obj.start, `${what}.start`);
+  if (start < 0) throw new ValidationError(`${what}.start must be >= 0`);
+  const end = finiteNumber(obj.end, `${what}.end`);
+  if (end <= start) throw new ValidationError(`${what}.end must be after ${what}.start`);
+  if (end - start < BEAT_LIMITS.min - EPSILON)
+    throw new ValidationError(`${what} is ${(end - start).toFixed(2)}s long; beats are at least ${BEAT_LIMITS.min}s`);
+  const pick = <T extends string>(value: unknown, list: readonly T[], name: string): T => {
+    if (typeof value !== "string" || !(list as readonly string[]).includes(value))
+      throw new ValidationError(`${what}.${name} must be one of ${list.join(", ")}`);
+    return value as T;
+  };
+  return {
+    id: obj.id,
+    start,
+    end,
+    role: pick(obj.role, BEAT_ROLES, "role"),
+    feeling: pick(obj.feeling, BEAT_FEELINGS, "feeling"),
+    treatment: pick(obj.treatment, BEAT_TREATMENTS, "treatment"),
+  };
+}
+
 /** Strict syntax check of a whole timeline; library files and the clip range are checked by `checkTimeline`. */
 export function parseTimeline(raw: unknown): ClipTimeline {
   const obj = asObject(raw, "timeline");
-  rejectUnknownKeys(obj, ["items", "teaser"], "timeline");
+  rejectUnknownKeys(obj, ["items", "teaser", "beats"], "timeline");
   if (!Array.isArray(obj.items)) throw new ValidationError("timeline.items must be an array");
   if (obj.items.length > MAX_TIMELINE_ITEMS)
     throw new ValidationError(`At most ${MAX_TIMELINE_ITEMS} timeline items are allowed`);
@@ -656,7 +712,21 @@ export function parseTimeline(raw: unknown): ClipTimeline {
     if (end <= start) throw new ValidationError("timeline.teaser.end must be after timeline.teaser.start");
     teaser = { start, end };
   }
-  return { items, teaser };
+  let beats: Beat[] | undefined;
+  if (obj.beats !== undefined && obj.beats !== null) {
+    if (!Array.isArray(obj.beats)) throw new ValidationError("timeline.beats must be an array");
+    if (obj.beats.length > BEAT_LIMITS.max) throw new ValidationError(`At most ${BEAT_LIMITS.max} beats are allowed`);
+    const parsed = obj.beats.map((entry, i) => parseBeat(entry, `timeline.beats[${i}]`));
+    const beatIds = new Set<string>();
+    for (const [i, beat] of parsed.entries()) {
+      if (beatIds.has(beat.id)) throw new ValidationError(`timeline.beats[${i}].id "${beat.id}" is used twice`);
+      beatIds.add(beat.id);
+    }
+    const overlap = overlappingBeats(parsed);
+    if (overlap) throw new ValidationError(`Beats ${overlap[0].id} and ${overlap[1].id} overlap`);
+    if (parsed.length > 0) beats = parsed;
+  }
+  return beats ? { items, teaser, beats } : { items, teaser };
 }
 
 /** Library item for a reference in a timeline or settings, or null when the file is gone or of another kind. */
@@ -678,6 +748,9 @@ function checkTimeline(timeline: ClipTimeline, clip: { start: number; end: numbe
     if (item.kind === "overlay" && item.element.kind === "image" && !libraryItem(item.element.file, "sticker")) {
       throw new ValidationError(`${what}.element.file ${item.element.file} is not a sticker in the library`);
     }
+    if (item.kind === "music" && !libraryItem(item.file, "sound")) {
+      throw new ValidationError(`${what}.file ${item.file} is not a sound in the library`);
+    }
     if (item.kind === "sound") {
       const sound = libraryItem(item.file, "sound");
       if (!sound) throw new ValidationError(`${what}.file ${item.file} is not a sound in the library`);
@@ -692,6 +765,17 @@ function checkTimeline(timeline: ClipTimeline, clip: { start: number; end: numbe
   }
   const overlap = overlappingZooms(timeline.items);
   if (overlap) throw new ValidationError(`Zoom items ${overlap[0].id} and ${overlap[1].id} overlap`);
+  const slowOverlap = overlappingSlowmos(timeline.items);
+  if (slowOverlap) throw new ValidationError(`Slowmo items ${slowOverlap[0].id} and ${slowOverlap[1].id} overlap`);
+  if (timeline.beats) {
+    for (const [i, beat] of timeline.beats.entries()) {
+      if (beat.start < clip.start - EPSILON || beat.end > clip.end + EPSILON) {
+        throw new ValidationError(
+          `timeline.beats[${i}] ${beat.start}s-${beat.end}s must lie inside the clip (${clip.start}s-${clip.end}s)`,
+        );
+      }
+    }
+  }
   const teaser = timeline.teaser;
   if (!teaser) return;
   if (teaser.start < clip.start - EPSILON || teaser.end > clip.end + EPSILON) {
@@ -847,6 +931,7 @@ function invalidateRender(clip: Clip, stale: string[]): void {
   if (isBusy(clip))
     throw new ConflictError(`Clip ${clip.id} is ${clip.render.status}; cancel the render before changing it`);
   delete clip.qa;
+  delete clip.review;
   if (clip.render.file) stale.push(clip.render.file);
   clip.render = { status: "idle", progress: 0 };
 }
@@ -949,6 +1034,20 @@ export async function patchClip(id: string, clipId: string, patch: ClipPatch): P
       const { teaser } = timeline;
       if (teaser.start < start - EPSILON || teaser.end > end + EPSILON) timeline = { ...timeline, teaser: null };
     }
+    // The same for beats: clamp them to the new range and drop the ones that are left with nothing.
+    const { beats } = timeline;
+    if (timingChanged && beats) {
+      const kept = beats
+        .map((beat) => ({ ...beat, start: Math.max(beat.start, start), end: Math.min(beat.end, end) }))
+        .filter((beat) => beat.end - beat.start >= BEAT_LIMITS.min - EPSILON);
+      const same =
+        kept.length === beats.length &&
+        kept.every((beat, i) => beat.start === beats[i]!.start && beat.end === beats[i]!.end);
+      if (!same) {
+        const { beats: _dropped, ...rest } = timeline;
+        timeline = kept.length > 0 ? { ...rest, beats: kept } : rest;
+      }
+    }
     const requestedTime = patch.thumbnail?.time;
     if (requestedTime !== undefined && requestedTime !== null && (requestedTime < start || requestedTime > end)) {
       throw new ValidationError(`thumbnail.time ${requestedTime}s is outside the clip (${start}s-${end}s)`);
@@ -971,7 +1070,10 @@ export async function patchClip(id: string, clipId: string, patch: ClipPatch): P
     clip.thumbnail = thumbnail;
     // A cover without its own text shows the clip title.
     const headlineChanged = patch.title !== undefined && patch.title !== clip.title && thumbnail.text === null;
-    if (framingChanged || thumbnailChanged || headlineChanged) clearGeneratedThumbnail(clip, stale);
+    // An automatic cover is picked from the frames that play, so other beats can make it stale.
+    const beatsChanged =
+      JSON.stringify(timeline.beats ?? null) !== JSON.stringify(clip.timeline.beats ?? null) && thumbnail.time === null;
+    if (framingChanged || thumbnailChanged || headlineChanged || beatsChanged) clearGeneratedThumbnail(clip, stale);
     if (patch.title !== undefined) clip.title = patch.title;
     if (patch.selected !== undefined) clip.selected = patch.selected;
     p.clips.sort(byStart);
@@ -1113,13 +1215,14 @@ const STAGES: Record<StageId, (ctx: StageContext) => Promise<StageResult>> = {
     };
   },
 
-  async transcribe({ project, paths, report, signal }) {
+  async transcribe({ project, paths, opts, report, signal }) {
     const source = requireSource(project);
     if (!(await probeMedia(paths.source)).hasAudio) {
       const empty: Transcript = { language: "", model: "", segments: [] };
       const silence: LoudnessEnvelope = { step: 0.5, rms: [] };
       await Bun.write(paths.transcript, JSON.stringify(empty));
       await Bun.write(paths.loudness, JSON.stringify(silence));
+      await rm(paths.speakers, { force: true });
       return {
         message: "no audio track",
         commit(p) {
@@ -1135,23 +1238,76 @@ const STAGES: Record<StageId, (ctx: StageContext) => Promise<StageResult>> = {
     }
     report(0, "Extracting audio");
     await extractAudio(paths.source, paths.audio, signal);
-    const { transcript, warnings } = await transcribe(
-      paths.audio,
-      { language: project.options.language, duration: source.duration },
-      (progress, message) => report(0.03 + 0.92 * progress, message ?? "Transcribing"),
-      signal,
-    );
+    // Turns of an earlier transcript do not fit this one.
+    await rm(paths.speakers, { force: true });
+    const engine = advancedSpeakers(opts.advanced);
+    let transcript: Transcript | undefined;
+    let warnings: string[] = [];
+    let turns: Turn[] = [];
+    if (engine === "elevenlabs") {
+      // One call returns the words and their speakers, so whisper is skipped unless the call fails.
+      try {
+        const hosted = await diarizeAudio(
+          "elevenlabs",
+          {
+            audioPath: paths.audio,
+            transcript: { language: "", model: "", segments: [] },
+            language: project.options.language,
+            duration: source.duration,
+          },
+          (progress, message) => report(0.03 + 0.92 * progress, message ?? "Transcribing with ElevenLabs"),
+          signal,
+        );
+        ({ transcript, turns } = hosted);
+        warnings = hosted.warnings;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        warnings.push(
+          `ElevenLabs failed, so whisper made the transcript and no speakers were labelled: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    if (!transcript) {
+      const local = await transcribe(
+        paths.audio,
+        { language: project.options.language, duration: source.duration },
+        (progress, message) => report(0.03 + (engine === "local" ? 0.6 : 0.92) * progress, message ?? "Transcribing"),
+        signal,
+      );
+      transcript = local.transcript;
+      warnings.push(...local.warnings);
+      if (engine === "local") {
+        try {
+          const found = await diarizeAudio(
+            "local",
+            { audioPath: paths.audio, transcript, language: transcript.language, duration: source.duration },
+            (progress, message) => report(0.63 + 0.3 * progress, message ?? "Finding speakers"),
+            signal,
+          );
+          turns = found.turns;
+          warnings.push(...found.warnings);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          warnings.push(
+            `Speaker detection failed, so no speakers were labelled: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+    }
     report(0.95, "Measuring loudness");
     const loudness = await loudnessEnvelope(paths.audio);
     await Bun.write(paths.transcript, JSON.stringify(transcript));
     await Bun.write(paths.loudness, JSON.stringify(loudness));
+    // The webcam stage labels the words once the facecam is known; it needs the turns and which engine made them.
+    if (engine !== "off" && turns.length > 0)
+      await Bun.write(paths.speakers, JSON.stringify({ engine, turns } satisfies SpeakerTurns));
     const words = transcript.segments.reduce((sum, segment) => sum + segment.words.length, 0);
     return {
-      message: `${words} words, language ${transcript.language}`,
+      message: `${words} words, language ${transcript.language}${turns.length > 0 ? `, ${new Set(turns.map((turn) => turn.speaker)).size} speakers found` : ""}`,
       commit(p) {
         replaceWarnings(
           p,
-          [WARNING_PREFIX.transcribe, WARNING_PREFIX.render],
+          [WARNING_PREFIX.transcribe, WARNING_PREFIX.speakers, WARNING_PREFIX.render],
           warnings.map((warning) => WARNING_PREFIX.transcribe + warning),
         );
       },
@@ -1218,21 +1374,86 @@ const STAGES: Record<StageId, (ctx: StageContext) => Promise<StageResult>> = {
   },
 
   async webcam({ project, paths, opts, report, signal }) {
-    if (project.webcam.source !== "auto" && opts.from !== "webcam") {
-      return { message: project.webcam.source === "manual" ? "kept manual rect" : "kept: no webcam" };
-    }
-    const webcam = await detectWebcam(paths.source, requireSource(project), report, signal);
+    const detected =
+      project.webcam.source !== "auto" && opts.from !== "webcam"
+        ? null
+        : await detectWebcam(paths.source, requireSource(project), (progress) => report(0.7 * progress), signal);
+    const rect = detected ? detected.rect : project.webcam.rect;
+    const speakers = await labelSpeakers(
+      project,
+      paths,
+      rect,
+      opts,
+      (progress, message) => report(0.7 + 0.3 * progress, message),
+      signal,
+    );
+    const message = detected
+      ? detected.rect
+        ? `webcam found (${Math.round(detected.confidence * 100)}%)`
+        : "no webcam found"
+      : project.webcam.source === "manual"
+        ? "kept manual rect"
+        : "kept: no webcam";
     return {
-      message: webcam.rect ? `webcam found (${Math.round(webcam.confidence * 100)}%)` : "no webcam found",
+      message: speakers.message ? `${message}; ${speakers.message}` : message,
       commit(p) {
+        replaceWarnings(
+          p,
+          [WARNING_PREFIX.speakers],
+          speakers.warnings.map((warning) => WARNING_PREFIX.speakers + warning),
+        );
+        if (!detected) return;
         const stale: string[] = [];
-        invalidateWebcamClips(p, webcam, stale, false);
-        p.webcam = webcam;
+        invalidateWebcamClips(p, detected, stale, false);
+        p.webcam = detected;
         return stale;
       },
     };
   },
 };
+
+/** What the transcribe stage leaves in speakers.json. */
+interface SpeakerTurns {
+  engine: "local" | "elevenlabs";
+  turns: Turn[];
+}
+
+/**
+ * Puts speaker labels on transcript.json once the facecam is known (Advanced, speakers). Does nothing, and
+ * leaves the transcript alone, when the feature is off or the transcribe stage found no turns.
+ */
+async function labelSpeakers(
+  project: Project,
+  paths: ProjectPaths,
+  webcam: Rect | null,
+  opts: PipelineOptions,
+  report: Report,
+  signal: AbortSignal | undefined,
+): Promise<{ message?: string; warnings: string[] }> {
+  if (advancedSpeakers(opts.advanced) === "off") return { warnings: [] };
+  const turnsFile = Bun.file(paths.speakers);
+  if (!(await turnsFile.exists())) return { warnings: [] };
+  const { engine, turns } = (await turnsFile.json()) as SpeakerTurns;
+  const transcript = await readJson<Transcript>(paths.transcript, "transcript");
+  try {
+    const result = await resolveSpeakers(
+      { sourcePath: paths.source, webcam, transcript, turns, engine },
+      report,
+      signal,
+    );
+    await Bun.write(paths.transcript, JSON.stringify(result.transcript));
+    const info = result.transcript.speakers;
+    return {
+      message: info
+        ? `${info.count} speakers, streamer by ${info.streamerBy === "mouth" ? "facecam mouth" : "talk time"}`
+        : undefined,
+      warnings: result.warnings,
+    };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return { warnings: [`Speaker labels were not added: ${error instanceof Error ? error.message : String(error)}`] };
+  }
+}
 
 async function runStage(id: string, stage: StageId, opts: PipelineOptions, signal?: AbortSignal): Promise<void> {
   const project = await updateProject(id, (p) => {
@@ -1340,6 +1561,7 @@ async function renderClipUnmarked(
     clip.render = { status: "rendering", progress: 0 };
     // A quality report describes the file that is about to be replaced.
     delete clip.qa;
+    delete clip.review;
   });
   const clip = findClip(started, clipId);
   const fileName = clipFileName(clip);
@@ -1448,7 +1670,23 @@ const CANDIDATE_COUNT = 6;
 const candidateCache = new Map<string, ThumbnailCandidate[]>();
 
 function candidateKey(project: Project, clip: Clip): string {
-  return [project.id, clip.id, clip.start, clip.end, JSON.stringify(project.webcam.rect)].join("|");
+  return [
+    project.id,
+    clip.id,
+    clip.start,
+    clip.end,
+    JSON.stringify(project.webcam.rect),
+    JSON.stringify(clip.timeline.beats ?? null),
+  ].join("|");
+}
+
+/**
+ * Source ranges that appear in the output when a cover must come from a frame that plays (beats cut parts of the clip
+ * out); undefined when the whole clip plays.
+ */
+function playingRanges(clip: Clip): { start: number; end: number }[] | undefined {
+  if ((clip.timeline.beats?.length ?? 0) === 0) return undefined;
+  return buildMainTimeMap(clip).segments.map((segment) => ({ start: segment.srcStart, end: segment.srcEnd }));
 }
 
 /** Forgets the cached suggestions of a project's clips (called when the project is deleted). */
@@ -1472,6 +1710,7 @@ async function resolveCandidates(project: Project, clip: Clip, signal?: AbortSig
       end: clip.end,
       webcam: project.webcam.rect,
       loudness,
+      playing: playingRanges(clip),
     },
     CANDIDATE_COUNT,
     signal,
@@ -1505,10 +1744,14 @@ async function generateThumbnailUnmarked(id: string, clipId: string, signal?: Ab
   const clip = findClip(project, clipId);
   const { source } = project;
   if (!source) throw new ConflictError("The source video is not downloaded yet");
+  const firstPlaying = playingRanges(clip)?.[0];
   const time =
     clip.thumbnail.time ??
     (await resolveCandidates(project, clip, signal))[0]?.time ??
-    clampFrameTime((clip.start + clip.end) / 2, source.duration);
+    clampFrameTime(
+      firstPlaying ? (firstPlaying.start + firstPlaying.end) / 2 : (clip.start + clip.end) / 2,
+      source.duration,
+    );
   const rendered = {
     start: clip.start,
     end: clip.end,

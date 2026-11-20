@@ -2,7 +2,7 @@ import { Pause, Play, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { CAPTION_FONTS } from "../../../shared/captions";
-import { ITEM_LIMITS, TEASER_LIMITS, ZOOM_LIMITS } from "../../../shared/effects";
+import { ITEM_LIMITS, MUSIC_ITEM_MAX, SLOWMO_RATE, TEASER_LIMITS, ZOOM_LIMITS } from "../../../shared/effects";
 import { computeLayout } from "../../../shared/layout";
 import {
   OUTPUT_SIZE,
@@ -34,7 +34,8 @@ import {
 import { WM_SIZE, WM_STROKE_MAX, WM_WIDTH } from "../../lib/watermarks";
 import { ColorField, Slider } from "../CustomLayoutPanel";
 import { useLibrary } from "../LibraryDialog";
-import { Button, inputClass, Panel } from "../ui";
+import { useSettings } from "../SettingsDialog";
+import { Badge, Button, inputClass, Panel } from "../ui";
 import { NumberField, TextField } from "../WatermarkPanel";
 import { BookendInspector } from "./BookendInspector";
 import { DecimalSlider, SecondsField, SelectField } from "./fields";
@@ -67,8 +68,11 @@ interface ItemProps extends Omit<Props, "selected"> {
 const EASES: { value: ZoomEase; label: string }[] = [
   { value: "punch", label: "Punch (snaps in 0.08 s, out 0.12 s)" },
   { value: "smooth", label: "Smooth (eases 0.4 s each way)" },
+  { value: "slow", label: "Slow push-in (eases over the whole item, best for 2 s or more)" },
 ];
 const LOOKS = (Object.keys(LOOK_LABELS) as LookId[]).map((value) => ({ value, label: LOOK_LABELS[value] }));
+/** Looks that belong to the Advanced story plan; offered only with Advanced mode on, or when the item already uses one. */
+const ADVANCED_LOOKS: LookId[] = ["cold", "warm"];
 const VOICES = (Object.keys(VOICE_LABELS) as VoiceFx[]).map((value) => ({ value, label: VOICE_LABELS[value] }));
 const ANIMATIONS: { value: OverlayAnimation; label: string }[] = [
   { value: "pop", label: "Pop" },
@@ -80,8 +84,14 @@ const ANIMATIONS: { value: OverlayAnimation; label: string }[] = [
 /** Every field of the selected timeline item, with the limits the server enforces. */
 function ItemInspector({ project, clip, player, edit, selected, onSelect }: ItemProps) {
   const library = useLibrary();
+  const advanced = useSettings().settings?.values.advancedMode ?? false;
   const { items, teaser } = clip.timeline;
   const item = items.find((i) => i.id === selected) ?? null;
+  // With Advanced mode off the choices are exactly the ones of before; an item that already uses one keeps it listed.
+  const looks = LOOKS.filter(
+    (o) => advanced || !ADVANCED_LOOKS.includes(o.value) || (item?.kind === "look" && item.look === o.value),
+  );
+  const eases = EASES.filter((o) => advanced || o.value !== "slow" || (item?.kind === "zoom" && item.ease === "slow"));
   const isTeaser = selected === TEASER_ID && teaser !== null;
   const locked = clip.render.status === "queued" || clip.render.status === "rendering";
 
@@ -101,7 +111,9 @@ function ItemInspector({ project, clip, player, edit, selected, onSelect }: Item
 
   if (!item && !isTeaser) return null;
 
-  const commit = (next: ClipTimeline, immediate = false) => edit(clip.id, { timeline: next }, immediate);
+  // The edit replaces the whole timeline, so everything but the items and the teaser (the story beats) is carried over.
+  const commit = (next: Pick<ClipTimeline, "items" | "teaser">, immediate = false) =>
+    edit(clip.id, { timeline: { ...clip.timeline, ...next } }, immediate);
   /** Replaces the selected item with `next`; sliders pass immediate = false so a drag sends one request. */
   const update = (next: TimelineItem, immediate = false) =>
     commit({ items: items.map((i) => (i.id === next.id ? next : i)), teaser }, immediate);
@@ -181,7 +193,10 @@ function ItemInspector({ project, clip, player, edit, selected, onSelect }: Item
         </div>
         <p className="-mt-1 text-[11px] text-zinc-500">
           Seconds from the clip start;{" "}
-          {isTeaser ? `${TEASER_LIMITS.min}-${TEASER_LIMITS.max}` : `${ITEM_LIMITS.min}-${ITEM_LIMITS.max}`} s long.
+          {isTeaser
+            ? `${TEASER_LIMITS.min}-${TEASER_LIMITS.max}`
+            : `${ITEM_LIMITS.min}-${item?.kind === "music" ? MUSIC_ITEM_MAX : ITEM_LIMITS.max}`}{" "}
+          s long.
         </p>
 
         {isTeaser && (
@@ -205,7 +220,7 @@ function ItemInspector({ project, clip, player, edit, selected, onSelect }: Item
             <SelectField
               label="Ease"
               value={item.ease}
-              options={EASES}
+              options={eases}
               onChange={(ease) => update({ ...item, ease }, true)}
             />
             <div className="flex flex-col gap-1.5 text-xs text-zinc-400">
@@ -266,7 +281,7 @@ function ItemInspector({ project, clip, player, edit, selected, onSelect }: Item
           <SelectField
             label="Look"
             value={item.look}
-            options={LOOKS}
+            options={looks}
             onChange={(look) => update({ ...item, look }, true)}
           />
         )}
@@ -295,6 +310,44 @@ function ItemInspector({ project, clip, player, edit, selected, onSelect }: Item
         )}
 
         {item?.kind === "sound" && <SoundFields item={item} player={player} update={update} />}
+
+        {item?.kind === "music" && (
+          <>
+            <div className="flex items-center gap-2 text-sm">
+              <span className="min-w-0 flex-1 truncate">{library.byFile.get(item.file)?.name ?? item.file}</span>
+              {library.byFile.get(item.file)?.mood && <Badge tone="info">{library.byFile.get(item.file)?.mood}</Badge>}
+            </div>
+            <DecimalSlider
+              label="Volume"
+              value={item.volume}
+              min={0}
+              max={2}
+              step={0.05}
+              format={(v) => `${Math.round(v * 100)}%`}
+              onChange={(volume) => update({ ...item, volume: round3(clamp(volume, 0, 2)) })}
+            />
+            <p className="text-[11px] leading-snug text-zinc-500">
+              A music bed loops or is cut to fill the item, ducks under voices and fades out at its end.
+            </p>
+          </>
+        )}
+
+        {item?.kind === "slowmo" && (
+          <>
+            <DecimalSlider
+              label="Speed"
+              value={item.rate}
+              min={SLOWMO_RATE.min}
+              max={SLOWMO_RATE.max}
+              step={0.05}
+              format={(v) => `${v.toFixed(2)}×`}
+              onChange={(rate) => update({ ...item, rate: round3(clamp(rate, SLOWMO_RATE.min, SLOWMO_RATE.max)) })}
+            />
+            <p className="text-[11px] leading-snug text-amber-300/90">
+              Picture and sound play slower, so the clip gets longer.
+            </p>
+          </>
+        )}
 
         {item?.kind === "overlay" && (
           <>

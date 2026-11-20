@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { buildCues, drawCaptions, type CaptionCue } from "../../shared/captions";
 import { relativeItems } from "../../shared/effects";
 import { computeLayout } from "../../shared/layout";
+import { mapItems, mapWords, type TimeMap } from "../../shared/timemap";
 import {
   OUTPUT_SIZE,
   type Clip,
@@ -21,6 +22,7 @@ import { cn, fmtTime } from "../lib/format";
 import { useAssetImage, useLibraryImages } from "../lib/images";
 import { drawCover, drawFlashes, drawOverlayItems, FramePainter } from "../lib/paint";
 import { usePlayer, type Player } from "../lib/player";
+import { outputAt, retimeMap, sourceAt } from "../lib/retime";
 import { useToast } from "../lib/toast";
 import { drawableWatermarks, sharedOffscreen, useWatermarkBoxes, useWatermarkImages } from "../lib/watermarks";
 import { CustomOverlay } from "./CustomOverlay";
@@ -71,6 +73,8 @@ interface DrawState {
   wmImages: WatermarkImages;
   /** Timeline items in clip-relative time, and the decoded library stickers they use. */
   items: TimelineItem[];
+  /** Time map of a retimed clip (beats, slowmo); null for a plain one. */
+  map: TimeMap | null;
   stickers: WatermarkImages;
 }
 
@@ -98,10 +102,22 @@ export function Preview({
   const painter = useRef<FramePainter | null>(null);
   const [hover, setHover] = useState(false);
 
-  const cues = useMemo(
-    () => buildCues(words, clip.start, clip.end, clip.settings.captionStyle),
-    [words, clip.start, clip.end, clip.settings.captionStyle],
+  // Story beats and slowmo make the output differ from the source: everything the picture draws follows this map.
+  const map = useMemo(
+    () => retimeMap({ start: clip.start, end: clip.end, timeline: clip.timeline }),
+    [clip.start, clip.end, clip.timeline.items, clip.timeline.beats],
   );
+  const cues = useMemo(
+    () =>
+      map
+        ? buildCues(mapWords(words, map), 0, map.duration, clip.settings.captionStyle)
+        : buildCues(words, clip.start, clip.end, clip.settings.captionStyle),
+    [words, clip.start, clip.end, clip.settings.captionStyle, map],
+  );
+  useEffect(() => {
+    player.setMap(map);
+    return () => player.setMap(null);
+  }, [player, map]);
   const sourceSize = project.source ? { width: project.source.width, height: project.source.height } : null;
   const custom =
     clip.settings.layout === "custom" && sourceSize
@@ -116,8 +132,8 @@ export function Preview({
 
   const timeline = clip.timeline;
   const items = useMemo(
-    () => relativeItems(timeline.items, clip.start, clip.end),
-    [timeline.items, clip.start, clip.end],
+    () => (map ? mapItems(timeline.items, map) : relativeItems(timeline.items, clip.start, clip.end)),
+    [timeline.items, clip.start, clip.end, map],
   );
   const stickerFiles = useMemo(
     () => [
@@ -138,10 +154,10 @@ export function Preview({
       ),
     [stickerImages],
   );
-  const state = useRef<DrawState>({ project, clip, cues, fontsReady, image, marks, wmImages, items, stickers });
+  const state = useRef<DrawState>({ project, clip, cues, fontsReady, image, marks, wmImages, items, stickers, map });
   // Refreshed at commit time, before the redraw effect below and before the next animation frame.
   useLayoutEffect(() => {
-    state.current = { project, clip, cues, fontsReady, image, marks, wmImages, items, stickers };
+    state.current = { project, clip, cues, fontsReady, image, marks, wmImages, items, stickers, map };
   });
 
   const rendered = clip.render.status === "done" && clip.render.file ? clip.render.file : null;
@@ -168,6 +184,7 @@ export function Preview({
         wmImages: bitmaps,
         items: timed,
         stickers: stickerBitmaps,
+        map: m,
       } = state.current;
       // An intro or outro replaces the whole frame: no layout, captions or effects over it.
       const bookend = player.bookend;
@@ -188,14 +205,14 @@ export function Preview({
         c.settings,
         OUTPUT_SIZE,
       );
-      const t = video.currentTime - c.start;
+      const t = m ? outputAt(m, video.currentTime) : video.currentTime - c.start;
       // Paint order (same as the renderer): layout -> look -> zoom/shake -> watermarks -> overlays -> flash -> captions.
       framePainter.paint(ctx, { video, layout, image: background, output: OUTPUT_SIZE, items: timed, t });
       drawWatermarks(ctx, drawn, bitmaps, OUTPUT_SIZE, sharedOffscreen);
       drawOverlayItems(ctx, timed, t, stickerBitmaps, OUTPUT_SIZE, fonts);
       drawFlashes(ctx, timed, t, OUTPUT_SIZE);
       if (c.settings.subtitles && fonts) {
-        drawCaptions(ctx, cs, video.currentTime - c.start, c.settings.captionStyle, {
+        drawCaptions(ctx, cs, t, c.settings.captionStyle, {
           width: OUTPUT_SIZE.width,
           height: OUTPUT_SIZE.height,
           centerY: c.settings.captionY * OUTPUT_SIZE.height,
@@ -237,9 +254,16 @@ export function Preview({
   const volume = usePlayer(player, (p) => p.volume);
   const error = usePlayer(player, (p) => p.error);
 
-  const length = clip.end - clip.start;
+  // A retimed clip (story beats, slowmo) shows the length of what plays and reads the position in output time.
+  const length = map ? map.duration : clip.end - clip.start;
   const local =
-    segment === "outro" ? length : segment === "intro" ? 0 : Math.min(length, Math.max(0, time - clip.start));
+    segment === "outro"
+      ? length
+      : segment === "intro"
+        ? 0
+        : map
+          ? Math.min(length, outputAt(map, time))
+          : Math.min(length, Math.max(0, time - clip.start));
   const togglePlay = () => player.toggle().catch((e: unknown) => toast.error(e));
 
   const locked = clip.render.status === "queued" || clip.render.status === "rendering";
@@ -262,7 +286,7 @@ export function Preview({
     const byId = new Map(next.map((w) => [w.id, w]));
     const shownIds = new Set(overlayElements.map((w) => w.id));
     onTimelineChange({
-      teaser: timeline.teaser,
+      ...timeline,
       items: timeline.items.flatMap((i): TimelineItem[] => {
         if (i.kind !== "overlay" || !shownIds.has(i.id)) return [i];
         const element = byId.get(i.id);
@@ -355,7 +379,7 @@ export function Preview({
                 y={focusItem.y}
                 onChange={(x, y) =>
                   onTimelineChange({
-                    teaser: timeline.teaser,
+                    ...timeline,
                     items: timeline.items.map((i) => (i.id === focusItem.id ? { ...focusItem, x, y } : i)),
                   })
                 }
@@ -373,7 +397,10 @@ export function Preview({
             max={length}
             step={0.01}
             value={local}
-            onChange={(e) => player.seek(clip.start + Number(e.target.value))}
+            onChange={(e) => {
+              const at = Number(e.target.value);
+              player.seek(map ? sourceAt(map, at) : clip.start + at);
+            }}
             aria-label="Position in clip"
             aria-valuetext={`${fmtTime(local)} of ${fmtTime(length)}`}
             className="w-full"

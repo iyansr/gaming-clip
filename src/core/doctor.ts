@@ -1,9 +1,10 @@
 import { stat } from "node:fs/promises";
 import { basename } from "node:path";
 
-import { BIN, MODELS } from "./config";
+import { BIN, MODELS, SPEAKER_MODELS } from "./config";
 import { videoEncoderArgs } from "./encoder";
 import { run } from "./exec";
+import { advancedSpeakers } from "./settings";
 
 export interface DepStatus {
   name: string;
@@ -58,6 +59,18 @@ async function ffmpegStatus(binary: string): Promise<DepStatus> {
   }
 }
 
+async function modelStatus(path: string): Promise<DepStatus> {
+  const name = basename(path);
+  const info = await stat(path).catch(() => null);
+  if (!info?.isFile() || info.size === 0) return { name, ok: false, detail: "missing", fix: "bun run setup" };
+  return { name, ok: true, detail: `${(info.size / 1024 / 1024).toFixed(1)} MB` };
+}
+
+/** The local speaker diarizer's model files (Advanced mode, `advSpeakers: "local"`). */
+export async function speakerModelStatuses(): Promise<DepStatus[]> {
+  return Promise.all([SPEAKER_MODELS.segmentation.path, SPEAKER_MODELS.embedding.path].map(modelStatus));
+}
+
 /** ffmpeg, ffprobe, yt-dlp, whisper-cli + the model files. Never throws. */
 export async function checkDeps(): Promise<DepStatus[]> {
   const binaries = await Promise.all(
@@ -65,15 +78,8 @@ export async function checkDeps(): Promise<DepStatus[]> {
       bin.name === "ffmpeg" ? ffmpegStatus(bin.binary()) : binaryStatus(bin.name, bin.binary(), bin.versionArgs),
     ),
   );
-  const models = await Promise.all(
-    Object.values(MODELS).map(async (model): Promise<DepStatus> => {
-      const name = basename(model.path);
-      const info = await stat(model.path).catch(() => null);
-      if (!info?.isFile() || info.size === 0) {
-        return { name, ok: false, detail: "missing", fix: "bun run setup" };
-      }
-      return { name, ok: true, detail: `${(info.size / 1024 / 1024).toFixed(1)} MB` };
-    }),
-  );
-  return [...binaries, ...models];
+  const models = await Promise.all(Object.values(MODELS).map((model) => modelStatus(model.path)));
+  // Only a user who chose local speaker labels needs these; everyone else is not told about them.
+  const speakers = advancedSpeakers() === "local" ? await speakerModelStatuses() : [];
+  return [...binaries, ...models, ...speakers];
 }

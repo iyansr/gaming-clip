@@ -1,18 +1,34 @@
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { Project, ProjectOptions, StageId } from "../shared/types";
+import type { PostPlatform, Project, ProjectOptions, StageId } from "../shared/types";
+import { accountStatus } from "./accounts";
 import { projectPaths } from "./config";
 import { removeOutputs, renderProjectClip, resetStages, runPipeline, type PipelineOptions } from "./pipeline";
+import { postBlocker, postClip } from "./post";
+import { reviewClip } from "./review";
 import { getSettings } from "./settings";
-import { busyElsewhere, clearBusy, ConflictError, listProjects, markBusy, NotFoundError, updateProject } from "./store";
+import {
+  busyElsewhere,
+  clearBusy,
+  ConflictError,
+  getProject,
+  listProjects,
+  markBusy,
+  NotFoundError,
+  updateProject,
+} from "./store";
+
+type JobKind = "pipeline" | "render" | "review" | "post";
 
 interface Job {
   projectId: string;
-  kind: "pipeline" | "render";
+  kind: JobKind;
   clipId?: string;
   controller: AbortController;
   run: (signal: AbortSignal) => Promise<unknown>;
+  /** Undoes state written when the job was queued, for a job cancelled before it ever started. */
+  onCancel?: () => Promise<void> | void;
   /** Resolves (never rejects) when the job has finished, been cancelled while queued, or been aborted. */
   settled: Promise<void>;
   settle: () => void;
@@ -26,9 +42,24 @@ interface Job {
 const queue: Job[] = [];
 const running = new Set<Job>();
 
-function createJob(projectId: string, kind: Job["kind"], run: Job["run"], clipId?: string): Job {
+function createJob(
+  projectId: string,
+  kind: JobKind,
+  run: Job["run"],
+  clipId?: string,
+  onCancel?: Job["onCancel"],
+): Job {
   const { promise, resolve } = Promise.withResolvers<void>();
-  return { projectId, kind, clipId, controller: new AbortController(), run, settled: promise, settle: resolve };
+  return {
+    projectId,
+    kind,
+    clipId,
+    controller: new AbortController(),
+    run,
+    onCancel,
+    settled: promise,
+    settle: resolve,
+  };
 }
 
 async function execute(job: Job): Promise<void> {
@@ -49,10 +80,13 @@ async function execute(job: Job): Promise<void> {
   }
 }
 
+/** Jobs that must run alone: the pipeline (download, whisper) and the review (plans and renders the clip itself). */
+const runsAlone = (job: Job) => job.kind === "pipeline" || job.kind === "review";
+
 function pump(): void {
   for (let next = queue[0]; next; next = queue[0]) {
-    const alone = next.kind === "pipeline";
-    const exclusive = [...running].some((job) => job.kind === "pipeline");
+    const alone = runsAlone(next);
+    const exclusive = [...running].some(runsAlone);
     if (exclusive || (alone ? running.size > 0 : running.size >= getSettings().values.renderJobs)) return;
     queue.shift();
     running.add(next);
@@ -68,6 +102,12 @@ function push(job: Job): Promise<void> {
 
 /** Projects whose pipeline was accepted but is not in the queue yet (still awaiting its first write). */
 const reservedPipelines = new Set<string>();
+
+/** `project:clip:platform` of uploads between the conflict check and the job reaching the queue (double clicks). */
+const reservedPosts = new Set<string>();
+
+/** `project:clip` of reviews between the conflict check and the job reaching the queue (double clicks). */
+const reservedReviews = new Set<string>();
 
 export function isPipelineActive(projectId: string): boolean {
   return (
@@ -141,8 +181,194 @@ export async function enqueueRender(projectId: string, clipIds: string[]): Promi
   return project;
 }
 
+/** Sets or clears `clip.reviewJob`; a project deleted in the meantime is not an error for the job. */
+async function setReviewJob(
+  projectId: string,
+  clipId: string,
+  state: { status: "queued" | "running" | "error"; round?: number; error?: string } | undefined,
+): Promise<void> {
+  await updateProject(projectId, (project) => {
+    const clip = project.clips.find((candidate) => candidate.id === clipId);
+    if (!clip) return;
+    if (state === undefined) delete clip.reviewJob;
+    else clip.reviewJob = state;
+  }).catch((error: unknown) => {
+    if (!(error instanceof NotFoundError)) throw error;
+  });
+}
+
+/**
+ * Queues the review loop for one clip. The returned project already shows `reviewJob: {status: "queued"}`; the job
+ * moves it to `running` (with the round), clears it on success or cancel, and records `error` on failure. Throws
+ * ConflictError when a review of the clip is already queued or running.
+ */
+export async function enqueueReview(projectId: string, clipId: string): Promise<Project> {
+  const reservation = `${projectId}:${clipId}`;
+  const busy =
+    reservedReviews.has(reservation) ||
+    [...running, ...queue].some((job) => job.kind === "review" && job.projectId === projectId && job.clipId === clipId);
+  if (busy) throw new ConflictError("This clip is already being reviewed");
+  reservedReviews.add(reservation);
+  let project: Project;
+  try {
+    project = await updateProject(projectId, (draft) => {
+      const clip = draft.clips.find((candidate) => candidate.id === clipId);
+      if (!clip) throw new NotFoundError(`Clip not found: ${clipId}`);
+      clip.reviewJob = { status: "queued" };
+    });
+  } catch (error) {
+    reservedReviews.delete(reservation);
+    throw error;
+  }
+
+  const release = () => {
+    reservedReviews.delete(reservation);
+    return setReviewJob(projectId, clipId, undefined);
+  };
+  const queued = push(
+    createJob(
+      projectId,
+      "review",
+      async (signal) => {
+        try {
+          await setReviewJob(projectId, clipId, { status: "running" });
+          await reviewClip(projectId, clipId, { signal });
+          await setReviewJob(projectId, clipId, undefined);
+        } catch (error) {
+          // A cancelled review is not a failure: drop the marker instead of showing an error.
+          const state = signal.aborted
+            ? undefined
+            : { status: "error" as const, error: error instanceof Error ? error.message : String(error) };
+          await setReviewJob(projectId, clipId, state).catch(() => {});
+          throw error;
+        } finally {
+          reservedReviews.delete(reservation);
+        }
+      },
+      clipId,
+      release,
+    ),
+  );
+  // `settled` only resolves today; this keeps a future rejection from leaving "running" behind.
+  void queued.catch(async (error: unknown) => {
+    reservedReviews.delete(reservation);
+    await setReviewJob(projectId, clipId, {
+      status: "error",
+      error: error instanceof Error ? error.message : String(error),
+    }).catch(() => {});
+  });
+  return project;
+}
+
+/**
+ * The optimistic "uploading" entry of an enqueue: cancelled before it started → removed, refused before `postClip`
+ * wrote anything (busy project, missing file, ...) → recorded as an error. Both are no-ops once postClip replaced
+ * the entry with its own attempt.
+ */
+async function settleQueuedPost(
+  projectId: string,
+  clipId: string,
+  platform: PostPlatform,
+  attemptAt: string,
+  error?: string,
+): Promise<void> {
+  await updateProject(projectId, (project) => {
+    const clip = project.clips.find((candidate) => candidate.id === clipId);
+    if (!clip?.posts) return;
+    const entry = clip.posts.find(
+      (post) => post.platform === platform && post.postedAt === attemptAt && post.status === "uploading",
+    );
+    if (!entry) return;
+    if (error === undefined) {
+      const kept = clip.posts.filter((post) => post !== entry);
+      if (kept.length === 0) delete clip.posts;
+      else clip.posts = kept;
+    } else {
+      entry.status = "error";
+      entry.error = error;
+      entry.postedAt = new Date().toISOString();
+    }
+  }).catch((updateError: unknown) => {
+    // The project may have been deleted right after the cancel.
+    if (!(updateError instanceof NotFoundError)) throw updateError;
+  });
+}
+
+/**
+ * Queues one upload. Everything that can be refused without the network is checked here, so the caller gets a 409
+ * instead of a job that fails a moment later: the clip must be rendered, reviewed for that render, and the account
+ * connected. The returned project already shows the `uploading` entry; `postClip` replaces it with the outcome.
+ */
+export async function enqueuePost(projectId: string, clipId: string, platform: PostPlatform): Promise<Project> {
+  const current = await getProject(projectId);
+  const clip = current.clips.find((candidate) => candidate.id === clipId);
+  if (!clip) throw new NotFoundError(`Clip not found: ${clipId}`);
+  const blocker = postBlocker(clip, platform);
+  if (blocker) throw new ConflictError(blocker);
+  if (!accountStatus()[platform].connected) {
+    throw new ConflictError(`${platform} is not connected. Connect the account in Settings first`);
+  }
+  const reservation = `${projectId}:${clipId}:${platform}`;
+  const busy =
+    reservedPosts.has(reservation) ||
+    [...running, ...queue].some((job) => job.kind === "post" && job.projectId === projectId && job.clipId === clipId);
+  if (busy) throw new ConflictError("An upload is already running for this clip");
+
+  const attemptAt = new Date().toISOString();
+  const renderedAt = clip.render.renderedAt as string;
+  reservedPosts.add(reservation);
+  let project: Project;
+  try {
+    project = await updateProject(projectId, (draft) => {
+      const target = draft.clips.find((candidate) => candidate.id === clipId);
+      if (!target) throw new NotFoundError(`Clip not found: ${clipId}`);
+      target.posts = [...(target.posts ?? []), { platform, status: "uploading", postedAt: attemptAt, renderedAt }];
+    });
+  } catch (error) {
+    reservedPosts.delete(reservation);
+    throw error;
+  }
+
+  const release = () => {
+    reservedPosts.delete(reservation);
+    return settleQueuedPost(projectId, clipId, platform, attemptAt);
+  };
+  const queued = push(
+    createJob(
+      projectId,
+      "post",
+      async (signal) => {
+        try {
+          await postClip(projectId, clipId, platform, signal);
+        } catch (error) {
+          // postClip records its own failures; this only covers a refusal before its first write.
+          const message = error instanceof Error ? error.message : String(error);
+          await settleQueuedPost(projectId, clipId, platform, attemptAt, message).catch(() => {});
+          throw error;
+        } finally {
+          reservedPosts.delete(reservation);
+        }
+      },
+      clipId,
+      release,
+    ),
+  );
+  // `settled` only resolves today; this keeps a future rejection from leaving "uploading" behind.
+  void queued.catch(async (error: unknown) => {
+    reservedPosts.delete(reservation);
+    await settleQueuedPost(
+      projectId,
+      clipId,
+      platform,
+      attemptAt,
+      error instanceof Error ? error.message : String(error),
+    ).catch(() => {});
+  });
+  return project;
+}
+
 /** Removes queued jobs of a project from the queue and aborts its running job, waiting until it has stopped. */
-async function cancelJobs(projectId: string, kinds: Job["kind"][]): Promise<Job[]> {
+async function cancelJobs(projectId: string, kinds: JobKind[]): Promise<Job[]> {
   const matches = (job: Job) => job.projectId === projectId && kinds.includes(job.kind);
   const cancelledQueued = queue.filter(matches);
   for (const job of cancelledQueued) {
@@ -153,11 +379,14 @@ async function cancelJobs(projectId: string, kinds: Job["kind"][]): Promise<Job[
   const active = [...running].filter(matches);
   for (const job of active) job.controller.abort();
   await Promise.all(active.map((job) => job.settled));
+  // A queued job never ran, so nothing else undoes the state its enqueue wrote.
+  await Promise.all(cancelledQueued.map(async (job) => job.onCancel?.()));
   return cancelledQueued;
 }
 
-async function cancel(projectId: string, kinds: Job["kind"][]): Promise<void> {
-  const cancelled = await cancelJobs(projectId, kinds);
+/** Queued and running render jobs of the project; their clips go back to idle. */
+export async function cancelRenders(projectId: string): Promise<void> {
+  const cancelled = await cancelJobs(projectId, ["render"]);
   const clipIds = new Set(cancelled.map((job) => job.clipId));
   if (clipIds.size === 0) return;
   await updateProject(projectId, (p) => {
@@ -170,11 +399,20 @@ async function cancel(projectId: string, kinds: Job["kind"][]): Promise<void> {
   });
 }
 
-/** Queued and running render jobs of the project; their clips go back to idle. */
-export const cancelRenders = (projectId: string) => cancel(projectId, ["render"]);
+/** Queued and running review jobs of the project. */
+export async function cancelReviews(projectId: string): Promise<void> {
+  await cancelJobs(projectId, ["review"]);
+}
+
+/** Queued and running uploads of the project; a queued one loses its "uploading" entry, a running one records "Upload cancelled". */
+export async function cancelPosts(projectId: string): Promise<void> {
+  await cancelJobs(projectId, ["post"]);
+}
 
 /** Every queued and running job of the project. */
-export const cancelProject = (projectId: string) => cancel(projectId, ["pipeline", "render"]);
+export async function cancelProject(projectId: string): Promise<void> {
+  await cancelJobs(projectId, ["pipeline", "render", "review", "post"]);
+}
 
 /** Graceful shutdown: aborts the running job (killing its ffmpeg/whisper child) and drops everything queued. */
 export async function cancelAll(): Promise<void> {
@@ -200,6 +438,12 @@ export async function recoverInterrupted(): Promise<void> {
     const clipsBusy = project.clips.some(
       (clip) => clip.render.status === "queued" || clip.render.status === "rendering",
     );
+    // An upload of the killed process left its "uploading" entry; postClip would replace it on the next attempt
+    // anyway, but until then the UI must not claim an upload is still running.
+    const postsUploading = project.clips.some((clip) => (clip.posts ?? []).some((post) => post.status === "uploading"));
+    const reviewsPending = project.clips.some(
+      (clip) => clip.reviewJob?.status === "queued" || clip.reviewJob?.status === "running",
+    );
     if (clipsBusy) {
       // Partial renders from the killed process are never renamed into place.
       const { clipsDir } = projectPaths(project.id);
@@ -208,7 +452,7 @@ export async function recoverInterrupted(): Promise<void> {
       }
     }
     await clearBusy(project.id);
-    if (!stagesRunning && !clipsBusy) continue;
+    if (!stagesRunning && !clipsBusy && !postsUploading && !reviewsPending) continue;
     await updateProject(project.id, (p) => {
       for (const stage of Object.keys(p.stages) as StageId[]) {
         const state = p.stages[stage];
@@ -218,6 +462,15 @@ export async function recoverInterrupted(): Promise<void> {
       for (const clip of p.clips) {
         if (clip.render.status === "queued" || clip.render.status === "rendering")
           clip.render = { status: "idle", progress: 0 };
+        for (const post of clip.posts ?? []) {
+          if (post.status === "uploading") {
+            post.status = "error";
+            post.error = "Interrupted by restart";
+          }
+        }
+        if (clip.reviewJob?.status === "queued" || clip.reviewJob?.status === "running") {
+          clip.reviewJob = { status: "error", error: "Interrupted by restart" };
+        }
       }
     });
   }

@@ -13,6 +13,7 @@ import {
 } from "../shared/captions";
 import { drawCamBorder, drawCamMask, type ComposeContext } from "../shared/compose";
 import { computeLayout, type LayoutLayer } from "../shared/layout";
+import { buildMainTimeMap, hasRetiming, mapWords } from "../shared/timemap";
 import {
   OUTPUT_SIZE,
   type ClipSettings,
@@ -32,14 +33,18 @@ import {
   layoutFxChains,
   overlayFxChains,
   planAudioFx,
+  planRetime,
   planVideoFx,
   probeMedia,
   requireLibraryFile,
+  retimeAudioChains,
+  retimeVideoChains,
   tailOf,
   teaserRange,
   watchProgress,
   type AudioFx,
   type Bookends,
+  type RetimePlan,
   type VideoFx,
 } from "./fx";
 
@@ -105,6 +110,17 @@ function frameRate(fps: number): { arg: string; value: number } {
   return { arg: String(rounded), value: rounded };
 }
 
+/**
+ * Caption cues in the time of the clip pass. A clip with beats or slowmo maps the words through the time map first
+ * (cut words vanish, the rest land where their sound plays); any other clip keeps the plain source-minus-start cueing.
+ */
+function captionCues(job: RenderJob): CaptionCue[] {
+  const timed = { start: job.start, end: job.end, timeline: job.timeline };
+  if (!hasRetiming(timed)) return buildCues(job.words, job.start, job.end, job.settings.captionStyle);
+  const map = buildMainTimeMap(timed);
+  return buildCues(mapWords(job.words, map), 0, map.duration, job.settings.captionStyle);
+}
+
 const evenAtLeast2 = (n: number) => Math.max(2, Math.round(n / 2) * 2);
 
 /** A layout layer snapped to what ffmpeg can do exactly (even sizes and positions) and clipped to the frame. */
@@ -133,6 +149,8 @@ interface GraphPlan {
   fx: VideoFx;
   /** Voice distortion and library sounds; null when the clip audio passes through untouched. */
   audio: AudioFx | null;
+  /** Beats or slowmo: the clip pass is cut out of the source piece by piece; null = from start to end at speed 1. */
+  retime: RetimePlan | null;
 }
 
 function placeLayers(layers: LayoutLayer[], source: { width: number; height: number }): PlacedLayer[] {
@@ -243,7 +261,8 @@ export async function planGraph(job: RenderJob, tmpPath: string, scratch: string
   if (job.timeline.items.some((item) => item.kind === "overlay")) registerFonts();
   const fx = await planVideoFx(job.timeline, clip, job.libraryDir, stem, scratch);
   const audio = await planAudioFx(job.timeline, clip, job.sourcePath, job.libraryDir);
-  return { layers, fill: layout.fill, imageFile, watermarkFile, fx, audio };
+  const retime = planRetime(job.timeline, clip, frameRate(job.source.fps).arg);
+  return { layers, fill: layout.fill, imageFile, watermarkFile, fx, audio, retime };
 }
 
 /** Still-image inputs after the video (and caption pipe), in the order the graph refers to them. */
@@ -267,13 +286,18 @@ export function buildFilterGraph(
   const { layers } = plan;
   const n = layers.length;
   const files = extraFiles(plan);
-  const inputOf = (file: string) => (captions ? 2 : 1) + files.indexOf(file);
+  // A retimed clip reads its picture from `[rv]` (see retimeVideoChains); inputs 0..sources-1 are its pieces.
+  const { retime } = plan;
+  const sources = retime?.pieces.length ?? 1;
+  const source = retime ? "[rv]" : "[0:v]";
+  const inputOf = (file: string) => (captions ? sources + 1 : sources) + files.indexOf(file);
+  if (retime) chains.push(...retimeVideoChains(retime, fps));
 
   if (n > 0) {
     chains.push(
       n === 1
-        ? `[0:v]fps=${fps}:start_time=0[s0]`
-        : `[0:v]fps=${fps}:start_time=0,split=${n}${layers.map((_, i) => `[s${i}]`).join("")}`,
+        ? `${source}fps=${fps}:start_time=0[s0]`
+        : `${source}fps=${fps}:start_time=0,split=${n}${layers.map((_, i) => `[s${i}]`).join("")}`,
     );
   }
   layers.forEach(({ layer, src, dst, visible, maskFile }, i) => {
@@ -339,7 +363,7 @@ export function buildFilterGraph(
   chains.push(...overlays.chains);
   acc = overlays.acc;
   if (captions) {
-    chains.push(`[1:v]scale=out_color_matrix=bt709,format=yuva420p[cap]`);
+    chains.push(`[${sources}:v]scale=out_color_matrix=bt709,format=yuva420p[cap]`);
     chains.push(`${acc}[cap]overlay=0:${captions.y}[oc]`);
     acc = "[oc]";
   }
@@ -359,19 +383,17 @@ export function buildEncodeArgs(
   videoArgs: string[],
   outPath: string,
 ): string[] {
-  const duration = job.end - job.start;
-  const args = [
-    "-y",
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-ss",
-    job.start.toFixed(3),
-    "-t",
-    duration.toFixed(3),
-    "-i",
-    job.sourcePath,
-  ];
+  const { retime, audio } = plan;
+  const duration = retime?.duration ?? job.end - job.start;
+  const args = ["-y", "-hide_banner", "-loglevel", "error"];
+  if (retime) {
+    // One input per piece: out-of-order beats then never wait on each other's frames.
+    for (const piece of retime.pieces)
+      args.push("-ss", piece.srcStart.toFixed(3), "-t", piece.srcLength.toFixed(3), "-i", job.sourcePath);
+  } else {
+    args.push("-ss", job.start.toFixed(3), "-t", duration.toFixed(3), "-i", job.sourcePath);
+  }
+  const sources = retime?.pieces.length ?? 1;
   if (strip) {
     args.push(
       "-f",
@@ -391,17 +413,26 @@ export function buildEncodeArgs(
   const files = extraFiles(plan);
   for (const file of files)
     args.push("-loop", "1", "-framerate", fps, "-t", (stillLength.get(file) ?? duration).toFixed(3), "-i", file);
-  const { audio } = plan;
   for (const sound of audio?.sounds ?? []) args.push("-i", sound.file);
+  // A bed shorter than its stretch of the clip loops; atrim in the graph cuts it to length.
+  for (const bed of audio?.music ?? []) args.push(...(bed.loop ? ["-stream_loop", "-1"] : []), "-i", bed.file);
   const graph = buildFilterGraph(plan, fps, duration, strip);
-  const firstSoundInput = (strip ? 2 : 1) + files.length;
+  const firstSoundInput = (strip ? sources + 1 : sources) + files.length;
+  const audioChains = audio
+    ? [
+        ...(retime && audio.sourceAudio ? retimeAudioChains(retime) : []),
+        ...audioFxChains(audio, duration, firstSoundInput),
+      ]
+    : [];
+  // Without an audio plan the clip audio passes straight through, unless the clip is retimed (input 0 is then only
+  // its first piece, and a source without sound has nothing to pass).
+  const audioMap = audio ? "[aout]" : retime ? null : "0:a:0?";
   args.push(
     "-filter_complex",
-    audio ? [graph, ...audioFxChains(audio, duration, firstSoundInput)].join(";") : graph,
+    audio ? [graph, ...audioChains].join(";") : graph,
     "-map",
     "[vout]",
-    "-map",
-    audio ? "[aout]" : "0:a:0?",
+    ...(audioMap ? ["-map", audioMap] : []),
     ...videoArgs,
     "-pix_fmt",
     "yuv420p",
@@ -430,7 +461,7 @@ async function encode(
   onProgress: (progress: number) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const duration = job.end - job.start;
+  const duration = plan.retime?.duration ?? job.end - job.start;
   const fps = frameRate(job.source.fps);
 
   const captionY = Math.min(1, Math.max(0, job.settings.captionY)) * OUT_H;
@@ -516,7 +547,7 @@ export async function renderClip(
 ): Promise<void> {
   validate(job);
   signal?.throwIfAborted();
-  const cues = job.settings.subtitles ? buildCues(job.words, job.start, job.end, job.settings.captionStyle) : [];
+  const cues = job.settings.subtitles ? captionCues(job) : [];
   const { intro, outro } = job.settings;
   const introPath = intro ? await requireLibraryFile(job.libraryDir, intro, "The intro") : null;
   const outroPath = outro ? await requireLibraryFile(job.libraryDir, outro, "The outro") : null;

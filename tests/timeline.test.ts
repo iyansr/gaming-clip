@@ -219,3 +219,130 @@ describe("patchClip timeline", () => {
     expect(clip.timeline.teaser).toBeNull();
   });
 });
+
+const beat = (id: string, start: number, end: number, over: Record<string, unknown> = {}) => ({
+  id,
+  start,
+  end,
+  role: "build",
+  feeling: "calm",
+  treatment: "none",
+  ...over,
+});
+const withBeats = (beats: unknown, items: unknown[] = []) => ({ items, teaser: null, beats });
+
+describe("parseTimeline: story items", () => {
+  test("slow zoom, cold and warm looks, music and slowmo parse; bad values name their field", () => {
+    const parsed = parseTimeline(
+      timeline([
+        { ...zoom, ease: "slow" },
+        { id: "l1", kind: "look", start: 20, end: 22, look: "cold" },
+        { id: "l2", kind: "look", start: 20, end: 22, look: "warm" },
+        { id: "m1", kind: "music", start: 10, end: 40, file: "x.mp3", volume: 0.5 },
+        { id: "sm", kind: "slowmo", start: 14, end: 15, rate: 0.5 },
+      ]),
+    );
+    expect(parsed.items.map((item) => item.kind)).toEqual(["zoom", "look", "look", "music", "slowmo"]);
+    expect(() => parseTimeline(timeline([{ id: "sm", kind: "slowmo", start: 14, end: 15, rate: 0.2 }]))).toThrow(
+      "timeline.items[0].rate",
+    );
+    expect(() => parseTimeline(timeline([{ id: "sm", kind: "slowmo", start: 14, end: 15, rate: 1 }]))).toThrow(
+      "timeline.items[0].rate",
+    );
+    expect(() => parseTimeline(timeline([{ id: "l", kind: "look", start: 1, end: 2, look: "sepia" }]))).toThrow(
+      "timeline.items[0].look must be one of deepfry, bw, blur, cold, warm",
+    );
+    expect(() => parseTimeline(timeline([{ id: "m", kind: "music", start: 1, end: 2, file: "x.mp3" }]))).toThrow(
+      "timeline.items[0].volume",
+    );
+  });
+
+  test("music may be as long as a clip, every other item is capped at 60 s", () => {
+    const music = { id: "m1", kind: "music", start: 0, end: 150, file: "x.mp3", volume: 1 };
+    expect(parseTimeline(timeline([music])).items).toHaveLength(1);
+    expect(() => parseTimeline(timeline([{ ...music, end: 181 }]))).toThrow("items must be 0.1-180s");
+    expect(() => parseTimeline(timeline([{ ...zoom, end: 80 }]))).toThrow("items must be 0.1-60s");
+  });
+});
+
+describe("parseTimeline: beats", () => {
+  test("a timeline without beats has no beats key, with beats it keeps them in play order", () => {
+    expect("beats" in parseTimeline(timeline([]))).toBe(false);
+    expect("beats" in parseTimeline(withBeats([]))).toBe(false);
+    const parsed = parseTimeline(withBeats([beat("b1", 30, 35), beat("b2", 10, 20)]));
+    expect(parsed.beats!.map((b) => b.id)).toEqual(["b1", "b2"]);
+  });
+
+  test("closed lists, length, overlap, duplicate ids and unknown fields are rejected", () => {
+    expect(() => parseTimeline(withBeats([beat("b1", 10, 12, { treatment: "explode" })]))).toThrow(
+      "timeline.beats[0].treatment must be one of",
+    );
+    expect(() => parseTimeline(withBeats([beat("b1", 10, 12, { role: "hero" })]))).toThrow("timeline.beats[0].role");
+    expect(() => parseTimeline(withBeats([beat("b1", 10, 12, { feeling: "joy" })]))).toThrow("feeling");
+    expect(() => parseTimeline(withBeats([beat("b1", 10, 10.1)]))).toThrow("beats are at least 0.3s");
+    expect(() => parseTimeline(withBeats([beat("b1", 12, 10)]))).toThrow("must be after");
+    expect(() => parseTimeline(withBeats([beat("b1", 10, 14), beat("b2", 13, 16)]))).toThrow("Beats b1 and b2 overlap");
+    expect(() => parseTimeline(withBeats([beat("b1", 10, 12), beat("b1", 20, 22)]))).toThrow("used twice");
+    expect(() => parseTimeline(withBeats([{ ...beat("b1", 10, 12), wobble: 1 }]))).toThrow("Unknown timeline.beats[0]");
+    expect(() => parseTimeline(withBeats("nope"))).toThrow("timeline.beats must be an array");
+    const many = Array.from({ length: 13 }, (_, i) => beat(`b${i}`, i * 2, i * 2 + 1));
+    expect(() => parseTimeline(withBeats(many))).toThrow("At most 12 beats");
+  });
+});
+
+describe("patchClip: story items and beats", () => {
+  test("beats must lie inside the clip, slowmo items must not overlap, music needs a library sound", async () => {
+    const message = async (raw: unknown) =>
+      (await rejection(patchClip(projectId, clipId, { timeline: parseTimeline(raw) }))).message;
+    expect(await message(withBeats([beat("b1", 5, 15)]))).toContain("must lie inside the clip");
+    const slow = (id: string, start: number, end: number) => ({ id, kind: "slowmo", start, end, rate: 0.5 });
+    expect(await message(timeline([slow("a", 12, 14), slow("b", 13, 15)]))).toContain("Slowmo items a and b overlap");
+    expect(
+      await message(
+        timeline([{ id: "m", kind: "music", start: 12, end: 20, file: "f".repeat(32) + ".wav", volume: 1 }]),
+      ),
+    ).toContain("is not a sound in the library");
+  });
+
+  test("a music item may be longer than its sound: it loops", async () => {
+    const bed = await addLibraryItem(wav(), "audio/wav", "bed", "sad");
+    expect(bed.mood).toBe("sad");
+    const raw = timeline([{ id: "m", kind: "music", start: 12, end: 30, file: bed.file, volume: 0.6 }]);
+    const patched = await patchClip(projectId, clipId, { timeline: parseTimeline(raw) });
+    expect(patched.clips.find((c) => c.id === clipId)!.timeline.items).toHaveLength(1);
+  });
+
+  test("beats keep their slot on a timeline patch, change the render, and trimming clamps or drops them", async () => {
+    await updateProjectRender();
+    const beats = [beat("b1", 30, 38), beat("b2", 12, 20)];
+    const patched = await patchClip(projectId, clipId, { timeline: parseTimeline(withBeats(beats)) });
+    const clip = patched.clips.find((c) => c.id === clipId)!;
+    expect(clip.render).toEqual({ status: "idle", progress: 0 });
+    expect(clip.timeline.beats).toHaveLength(2);
+
+    // Trim to 15..35: b1 loses its tail, b2 loses its head, neither is dropped.
+    const trimmed = await patchClip(projectId, clipId, { start: 15, end: 35 });
+    const after = trimmed.clips.find((c) => c.id === clipId)!;
+    expect(after.timeline.beats!.map((b) => [b.id, b.start, b.end])).toEqual([
+      ["b1", 30, 35],
+      ["b2", 15, 20],
+    ]);
+    // Trim to 31..40: b2 is gone, b1 (30..35 after the first trim) keeps 31..35.
+    const narrow = await patchClip(projectId, clipId, { start: 31, end: 40 });
+    expect(narrow.clips.find((c) => c.id === clipId)!.timeline.beats!.map((b) => [b.id, b.start, b.end])).toEqual([
+      ["b1", 31, 35],
+    ]);
+    // Nothing left: the beats key goes away.
+    const gone = await patchClip(projectId, clipId, { start: 36, end: 40 });
+    expect(gone.clips.find((c) => c.id === clipId)!.timeline.beats).toBeUndefined();
+  });
+});
+
+async function updateProjectRender(): Promise<void> {
+  await patchClip(projectId, clipId, { start: 10, end: 40, timeline: parseTimeline(timeline([])) });
+  await updateProject(projectId, (project) => {
+    const clip = project.clips.find((candidate) => candidate.id === clipId)!;
+    clip.render = { status: "done", progress: 1, file: `${clipId}-b.mp4`, renderedAt: new Date().toISOString() };
+    clip.review = { status: "passed", rounds: 1, modelCalls: 1, faults: [], reviewedAt: "", renderedAt: "" };
+  });
+}

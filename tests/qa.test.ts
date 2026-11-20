@@ -5,8 +5,19 @@ import { join } from "node:path";
 
 import { BIN } from "../src/core/config";
 import { run } from "../src/core/exec";
-import { describeQa, findFlashes, measureQa, toOutput, type OutputLayout, type QaMeasureInput } from "../src/core/qa";
-import type { QaCheck } from "../src/shared/types";
+import { describeQa, findFlashes, measureQa, qaClip, type QaMeasureInput } from "../src/core/qa";
+import { rulesPath } from "../src/core/rules";
+import { buildTimeMap } from "../src/shared/timemap";
+import type { Beat, ClipTimeline, QaCheck, TimelineItem } from "../src/shared/types";
+
+const beat = (id: string, start: number, end: number): Beat => ({
+  id,
+  start,
+  end,
+  role: "build",
+  feeling: "calm",
+  treatment: "none",
+});
 
 let dir = "";
 
@@ -222,6 +233,53 @@ describe("measureQa", () => {
     const result = await measureQa(input(path));
     expect(result).toEqual({ faults: [], loudness: null, truePeak: null });
   });
+
+  test("caption cues on silence are faults only when the rule is on", async () => {
+    // Speech at 1–2 s and 4–5 s; the second cue at 3.5 s lands in the silent gap.
+    const audio = "sine=f=440:d=6,volume='2.45*(between(t,1,2)+between(t,4,5))':eval=frame";
+    const path = await makeClip("caption-sync", "", audio);
+    const captionStarts = [1.1, 3.5];
+
+    const off = await measureQa(input(path, { captionStarts }));
+    expect(checks(off.faults)).not.toContain("captionSync");
+
+    await Bun.write(rulesPath(), JSON.stringify({ disabled: [], thresholds: {} }));
+    try {
+      const on = await measureQa(input(path, { captionStarts }));
+      const sync = on.faults.filter((fault) => fault.check === "captionSync");
+      expect(sync).toHaveLength(1);
+      expect(sync[0]!.time).toBeCloseTo(3.5, 1);
+    } finally {
+      await rm(rulesPath(), { force: true });
+    }
+  });
+
+  test("rules skip disabled checks and override thresholds", async () => {
+    const flash = await makeClip(
+      "rules-flash",
+      "drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='eq(n,90)'",
+      tone(ON_TARGET),
+    );
+    await Bun.write(rulesPath(), JSON.stringify({ disabled: ["flash"], thresholds: {} }));
+    try {
+      expect(checks((await measureQa(input(flash))).faults)).not.toContain("flash");
+    } finally {
+      await rm(rulesPath(), { force: true });
+    }
+
+    const loud = await makeClip("rules-loud", "", tone("volume=7.5"));
+    await Bun.write(
+      rulesPath(),
+      JSON.stringify({ disabled: [], thresholds: { LOUDNESS_TOLERANCE: 20, TRUE_PEAK_LIMIT: 10 } }),
+    );
+    try {
+      const faults = checks((await measureQa(input(loud))).faults);
+      expect(faults).not.toContain("loudness");
+      expect(faults).not.toContain("truePeak");
+    } finally {
+      await rm(rulesPath(), { force: true });
+    }
+  });
 });
 
 const frames = (diffs: number[]) => diffs.map((diff, i) => ({ time: i / 30, diff }));
@@ -241,31 +299,151 @@ describe("findFlashes", () => {
   });
 });
 
-describe("toOutput", () => {
-  const plain: OutputLayout = { intro: 0, teaser: null, main: 20, outro: 0 };
+/** Where a source range plays in the finished file, as QA maps it (intro, teaser copy, clip, outro). */
+const toOutput = (
+  clip: { start: number; end: number; timeline: ClipTimeline },
+  extras: { introDuration?: number; outroDuration?: number },
+  range: { start: number; end: number },
+) =>
+  buildTimeMap(clip, extras)
+    .rangeToOutput(range.start, range.end)
+    .map((piece) => ({ start: piece.outStart, end: piece.outEnd }));
+
+describe("QA time mapping", () => {
+  const plain = { start: 100, end: 120, timeline: { items: [], teaser: null } };
 
   test("a plain clip: output time = source time - clip start", () => {
-    expect(toOutput(plain, 100, { start: 105, end: 110 })).toEqual([{ start: 5, end: 10 }]);
+    expect(toOutput(plain, {}, { start: 105, end: 110 })).toEqual([{ start: 5, end: 10 }]);
   });
 
   test("ranges are clipped to the clip, and fully outside ones vanish", () => {
-    expect(toOutput(plain, 100, { start: 95, end: 102 })).toEqual([{ start: 0, end: 2 }]);
-    expect(toOutput(plain, 100, { start: 130, end: 140 })).toEqual([]);
+    expect(toOutput(plain, {}, { start: 95, end: 102 })).toEqual([{ start: 0, end: 2 }]);
+    expect(toOutput(plain, {}, { start: 130, end: 140 })).toEqual([]);
   });
 
   test("intro and teaser push the clip back; a range in the teaser plays twice", () => {
-    const layout: OutputLayout = { intro: 2, teaser: { start: 8, length: 3 }, main: 20, outro: 4 };
+    const clip = { ...plain, timeline: { items: [], teaser: { start: 108, end: 111 } } };
+    const extras = { introDuration: 2, outroDuration: 4 };
     // Teaser segment: output 2..5 shows clip 8..11; clip segment starts at 5.
-    expect(toOutput(layout, 100, { start: 109, end: 110 })).toEqual([
+    expect(toOutput(clip, extras, { start: 109, end: 110 })).toEqual([
       { start: 3, end: 4 },
       { start: 14, end: 15 },
     ]);
-    expect(toOutput(layout, 100, { start: 102, end: 104 })).toEqual([{ start: 7, end: 9 }]);
+    expect(toOutput(clip, extras, { start: 102, end: 104 })).toEqual([{ start: 7, end: 9 }]);
     // Half in the teaser: the clipped part is copied.
-    expect(toOutput(layout, 100, { start: 110, end: 113 })).toEqual([
+    expect(toOutput(clip, extras, { start: 110, end: 113 })).toEqual([
       { start: 4, end: 5 },
       { start: 15, end: 18 },
     ]);
+  });
+
+  test("with beats the output follows beat order and the teaser is ignored", () => {
+    const clip = {
+      start: 100,
+      end: 112,
+      timeline: {
+        items: [],
+        teaser: { start: 101, end: 103 },
+        beats: [beat("b1", 108, 112), beat("b2", 100, 102)],
+      },
+    };
+    expect(toOutput(clip, {}, { start: 109, end: 110 })).toEqual([{ start: 1, end: 2 }]);
+    expect(toOutput(clip, {}, { start: 100, end: 101 })).toEqual([{ start: 4, end: 5 }]);
+    // Source 103..107 is cut.
+    expect(toOutput(clip, {}, { start: 103, end: 107 })).toEqual([]);
+  });
+});
+
+describe("qaClip with beats", () => {
+  const settings = { intro: null, outro: null };
+  const beats = [beat("b1", 108, 112), beat("b2", 100, 102)];
+  const clipOf = (items: TimelineItem[]) => ({
+    start: 100,
+    end: 112,
+    timeline: { items, teaser: null, beats },
+    settings,
+  });
+  const qa = (path: string, items: TimelineItem[]) =>
+    qaClip({ path, clip: clipOf(items), words: [], libraryDir: dir, target: TARGET, renderedAt: "" });
+
+  test("a black frame is intended when a flash item maps onto it, and a fault when it does not", async () => {
+    // Black frame at output 3.0 s = source 111.0 s (the first beat plays 108..112 first).
+    const path = await makeClip(
+      "beats-black",
+      "drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='eq(n,90)'",
+      tone(ON_TARGET),
+    );
+    const flash: TimelineItem = { id: "f", kind: "flash", start: 110.95, end: 111.1, color: "#000000" };
+    expect((await qa(path, [flash])).faults).toEqual([]);
+    // The same item placed where a plain "source - clip start" mapping would put it (source 103) is cut by the plan.
+    const wrong: TimelineItem = { id: "f", kind: "flash", start: 102.95, end: 103.1, color: "#000000" };
+    const missed = await qa(path, [wrong]);
+    expect(missed.faults).toHaveLength(1);
+    expect(missed.faults[0]!.time).toBeCloseTo(3, 1);
+  });
+
+  test("caption cues follow the beats and land on speech", async () => {
+    // Speech at output 0.5–1.5 s (beat one) and 4.5–5.5 s (beat two); the words match those positions.
+    const audio = "sine=f=440:d=6,volume='2.45*(between(t,0.5,1.5)+between(t,4.5,5.5))':eval=frame";
+    const path = await makeClip("beats-captions", "", audio);
+    const words = [
+      { text: "first", start: 108.5, end: 109.5 },
+      { text: "second", start: 100.5, end: 101.5 },
+    ];
+    await Bun.write(rulesPath(), JSON.stringify({ disabled: [], thresholds: {} }));
+    try {
+      const result = await qaClip({
+        path,
+        clip: {
+          start: 100,
+          end: 112,
+          timeline: { items: [], teaser: null, beats },
+          settings: { intro: null, outro: null, subtitles: true, captionStyle: "pop" },
+        },
+        words,
+        libraryDir: dir,
+        target: TARGET,
+        renderedAt: "",
+      });
+      expect(checks(result.faults)).not.toContain("captionSync");
+    } finally {
+      await rm(rulesPath(), { force: true });
+    }
+  });
+
+  test("the cut between two beats is not a fault", async () => {
+    // Hard cut at output 4.0 s.
+    const path = join(dir, "beats-cut.mp4");
+    await ff([
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=s=160x284:r=30:d=4",
+      "-f",
+      "lavfi",
+      "-i",
+      "mandelbrot=s=160x284:r=30",
+      "-f",
+      "lavfi",
+      "-i",
+      tone(ON_TARGET),
+      "-filter_complex",
+      "[1:v]trim=duration=2,setpts=PTS-STARTPTS[b];[0:v][b]concat=n=2:v=1:a=0[v]",
+      "-map",
+      "[v]",
+      "-map",
+      "2:a",
+      "-t",
+      "6",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "aac",
+      path,
+    ]);
+    expect((await qa(path, [])).faults).toEqual([]);
   });
 });
 

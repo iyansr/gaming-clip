@@ -1,9 +1,10 @@
 import { chmod, copyFile, mkdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
-import { MODELS, PLATFORM, TOOLS_DIR, type PlatformId } from "./config";
+import { MODELS, PLATFORM, SPEAKER_MODELS, TOOLS_DIR, type PlatformId } from "./config";
 import { BINARY_FORMULAS, checkDeps, type DepStatus } from "./doctor";
 import { run } from "./exec";
+import { advancedSpeakers } from "./settings";
 
 const MB = 1024 * 1024;
 
@@ -255,6 +256,41 @@ async function installBinaries(missing: string[]): Promise<void> {
   }
 }
 
+async function nonEmptyFile(path: string): Promise<boolean> {
+  const info = await stat(path).catch(() => null);
+  return Boolean(info?.isFile() && info.size > 0);
+}
+
+/**
+ * Downloads the local speaker diarizer's models into models/ (skipping files already there). The segmentation
+ * model ships inside a .tar.bz2; only its model file is kept. Progress goes to `onProgress` when given.
+ */
+export async function installSpeakerModels(onProgress?: (received: number, total: number) => void): Promise<void> {
+  const { segmentation, embedding } = SPEAKER_MODELS;
+  if (!(await nonEmptyFile(segmentation.path))) {
+    const staging = `${segmentation.path}.staging`;
+    await rm(staging, { recursive: true, force: true });
+    await mkdir(staging, { recursive: true });
+    try {
+      const archive = join(staging, "segmentation.tar.bz2");
+      await downloadFile(segmentation.archiveUrl, archive, basename(segmentation.path), onProgress, {
+        sha256: segmentation.archiveSha256,
+      });
+      await run("tar", ["-xf", archive, "-C", staging, segmentation.member]);
+      const extracted = join(staging, segmentation.member);
+      if (!(await nonEmptyFile(extracted))) throw new Error(`The segmentation download has no ${segmentation.member}`);
+      await rename(extracted, segmentation.path);
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+  }
+  if (!(await nonEmptyFile(embedding.path))) {
+    await downloadFile(embedding.url, embedding.path, basename(embedding.path), onProgress, {
+      sha256: embedding.sha256,
+    });
+  }
+}
+
 /** `bun run setup` / `clip setup`: returns the process exit code. */
 export async function runSetup(): Promise<number> {
   let statuses = await checkDeps();
@@ -268,6 +304,11 @@ export async function runSetup(): Promise<number> {
     if (statuses.find((status) => status.name === name)?.ok) continue;
     console.log(`\nDownloading ${name}`);
     await downloadFile(model.url, model.path, name);
+  }
+
+  if (advancedSpeakers() === "local") {
+    console.log("\nDownloading the speaker diarization models");
+    await installSpeakerModels();
   }
 
   statuses = await checkDeps();

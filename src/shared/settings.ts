@@ -13,3 +13,6 @@ export const MODEL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
 /** Loudness the Advanced quality checks expect (Settings > Advanced), in LUFS. -14 is documented by Spotify only. */
 export const DEFAULT_LOUDNESS_TARGET = -14;
 export const LOUDNESS_TARGET_RANGE = { min: -30, max: -5 } as const;
+/** Diarizer of the Advanced speakers feature: "local" = sherpa-onnx, "elevenlabs" = hosted speech-to-text. */
+export const SPEAKER_ENGINES = ["off", "local", "elevenlabs"] as const;
+export type SpeakerEngine = (typeof SPEAKER_ENGINES)[number];

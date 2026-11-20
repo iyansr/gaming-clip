@@ -103,11 +103,66 @@ export class LayoutPainter {
 }
 
 /** Canvas twins of the renderer's looks (src/core/render.ts), on a 1080-wide frame. */
-const LOOK_FILTER: Record<LookId, string> = {
+const LOOK_FILTER = {
   deepfry: "contrast(1.8) saturate(3) brightness(1.06)",
   bw: "grayscale(1)",
   blur: "blur(16px)",
-};
+} as const satisfies Partial<Record<LookId, string>>;
+
+/**
+ * The cold and warm grades are ffmpeg `colorbalance` (LOOK_FILTERS in src/core/fx.ts; keep the numbers in step):
+ * [shadows, midtones, highlights] per channel. A CSS filter cannot shift channels by tonal range, so they become an
+ * SVG per-channel lookup table that reproduces colorbalance's curves.
+ */
+const COLOR_BALANCE = {
+  cold: { r: [-0.18, -0.12, -0.06], g: [-0.03, 0, 0], b: [0.22, 0.16, 0.1] },
+  warm: { r: [0.2, 0.14, 0.07], g: [0.03, 0, 0], b: [-0.2, -0.12, -0.08] },
+} as const satisfies Partial<Record<LookId, Record<"r" | "g" | "b", readonly [number, number, number]>>>;
+
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+
+/**
+ * One channel of ffmpeg's colorbalance as a 256-entry table: value + 0.7 * (shadows * S + midtones * M + highlights * H)
+ * with piecewise-linear tonal weights of the value (fitted against ffmpeg's own output, max error under one level).
+ */
+function balanceTable([shadows, mids, highs]: readonly [number, number, number]): string {
+  const values: number[] = [];
+  for (let i = 0; i < 256; i++) {
+    const l = i / 255;
+    const s = clamp01((1 / 6 - l) * 8 + 0.5);
+    const m = clamp01((l - 1 / 6) * 8 + 0.5) * clamp01((1 / 3 - l) * 8 + 0.5);
+    const h = clamp01((l - 1 / 3) * 8 + 0.5);
+    values.push(Number(clamp01(l + 0.7 * (shadows * s + mids * m + highs * h)).toFixed(4)));
+  }
+  return values.join(" ");
+}
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+/** `filter` value of a look; the cold and warm tables are put into the page once, on first use. */
+function lookFilter(look: LookId): string {
+  if (look !== "cold" && look !== "warm") return LOOK_FILTER[look];
+  const id = `gc-look-${look}`;
+  if (!document.getElementById(id)) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("width", "0");
+    svg.setAttribute("height", "0");
+    svg.setAttribute("aria-hidden", "true");
+    svg.style.position = "absolute";
+    const filter = svg.appendChild(document.createElementNS(SVG_NS, "filter"));
+    filter.id = id;
+    // ffmpeg works on the encoded values, so the table must too (the SVG default is linearRGB).
+    filter.setAttribute("color-interpolation-filters", "sRGB");
+    const transfer = filter.appendChild(document.createElementNS(SVG_NS, "feComponentTransfer"));
+    for (const channel of ["r", "g", "b"] as const) {
+      const fn = transfer.appendChild(document.createElementNS(SVG_NS, `feFunc${channel.toUpperCase()}`));
+      fn.setAttribute("type", "table");
+      fn.setAttribute("tableValues", balanceTable(COLOR_BALANCE[look][channel]));
+    }
+    document.body.appendChild(svg);
+  }
+  return `url(#${id})`;
+}
 
 interface Surface {
   canvas: HTMLCanvasElement;
@@ -150,7 +205,7 @@ export class FramePainter {
   paint(ctx: CanvasRenderingContext2D, { video, layout, image, output, items, t }: FrameInput): void {
     const looks = items
       .filter((i): i is LookItem => i.kind === "look" && t >= i.start && t < i.end)
-      .map((i) => LOOK_FILTER[i.look])
+      .map((i) => lookFilter(i.look))
       .join(" ");
     const { scale, ox, oy } = frameTransformAt(items, t, output);
     const moved = scale !== 1 || ox !== 0 || oy !== 0;

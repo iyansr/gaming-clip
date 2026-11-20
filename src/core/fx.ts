@@ -16,6 +16,7 @@ import {
   overlayAnimExpr,
   relativeItems,
 } from "../shared/effects";
+import { buildMainTimeMap, hasRetiming, mapItems, teaserInMain, type TimeMap } from "../shared/timemap";
 import {
   OUTPUT_SIZE,
   type ClipTimeline,
@@ -42,6 +43,13 @@ const even = (n: number) => Math.ceil(n / 2) * 2;
 /** Transparent margin around a rotated element's bitmap, px: antialiasing and the outline's soft edge. */
 const BITMAP_PAD = 4;
 
+/** Music bed ducking under the clip audio (sidechaincompress options), fade-out at the end of a bed, seconds. */
+const DUCK = "threshold=0.03:ratio=6:attack=20:release=400:makeup=1";
+const MUSIC_FADE_OUT = 1.5;
+/** Beds of one file closer than this (seconds) are one bed. */
+const MUSIC_JOIN = 0.05;
+/** Fade at a cut between retimed pieces, seconds; hides the click of a hard cut in the sound. */
+const EDGE_FADE = 0.008;
 /** `#rgb` / `#rrggbb` as an ffmpeg colour. */
 export function ffColor(color: string): string {
   const hex = color.slice(1);
@@ -89,8 +97,8 @@ export interface VideoFx {
 }
 
 /**
- * The teaser as a range of the rendered clip (seconds from the clip start), or null when the timeline has none or
- * it falls outside the clip.
+ * The teaser as a range of the rendered clip pass (seconds from its start), or null when the timeline has none, has
+ * beats (they replace it), or it falls outside the clip. Slowmo inside the clip moves it (see src/shared/timemap.ts).
  */
 export function teaserRange(
   timeline: ClipTimeline,
@@ -98,6 +106,9 @@ export function teaserRange(
 ): { start: number; length: number } | null {
   const { teaser } = timeline;
   if (!teaser) return null;
+  if ((timeline.beats?.length ?? 0) > 0) return null;
+  const timed = { ...clip, timeline };
+  if (hasRetiming(timed)) return teaserInMain(timed);
   const duration = clip.end - clip.start;
   const start = Math.min(duration, Math.max(0, teaser.start - clip.start));
   const end = Math.min(duration, Math.max(0, teaser.end - clip.start));
@@ -156,7 +167,10 @@ export async function planVideoFx(
   stem: string,
   scratch: string[],
 ): Promise<VideoFx> {
-  const items = relativeItems(timeline.items, clip.start, clip.end);
+  const retimed = { ...clip, timeline };
+  const items = hasRetiming(retimed)
+    ? mapItems(timeline.items, buildMainTimeMap(retimed))
+    : relativeItems(timeline.items, clip.start, clip.end);
   const of = <K extends TimelineItem["kind"]>(kind: K) =>
     items.filter((item): item is Extract<TimelineItem, { kind: K }> => item.kind === kind);
   const overlayItems = of("overlay");
@@ -199,6 +213,9 @@ const LOOK_FILTERS: Record<LookId, string> = {
   deepfry: "eq=contrast=1.8:saturation=3:brightness=0.03",
   bw: "hue=s=0",
   blur: "gblur=sigma=16",
+  // Single filters: `enable=` gates only the last filter of a chain.
+  cold: "colorbalance=rs=-0.18:gs=-0.03:bs=0.22:rm=-0.12:bm=0.16:rh=-0.06:bh=0.1",
+  warm: "colorbalance=rs=0.2:gs=0.03:bs=-0.2:rm=0.14:bm=-0.12:rh=0.07:bh=-0.08",
 };
 
 /** Looks, then zoom/shake, on the composed layout `acc`. Returns the chains and the new tail label. */
@@ -290,12 +307,26 @@ export interface PlannedSound {
   volume: number;
 }
 
+/**
+ * A music bed: `length` s of the file from `skip`, starting `delay` s into the clip pass, looped when the file is
+ * shorter (the input is opened with `-stream_loop -1`), faded out over its last `fade` s, and ducked under the clip
+ * audio.
+ */
+export interface PlannedMusic extends PlannedSound {
+  loop: boolean;
+  fade: number;
+}
+
 export interface AudioFx {
   /** Whether the source has an audio stream; without it the mix starts from silence. */
   sourceAudio: boolean;
-  /** Clip-relative; empty when the source has no audio. */
+  /** Clip-relative (output time of the clip pass); empty when the source has no audio. */
   voices: VoiceItem[];
   sounds: PlannedSound[];
+  /** Music beds, in input order after the sounds. */
+  music: PlannedMusic[];
+  /** The clip audio comes from the retimed chain `[ra]` (beats or slowmo) instead of input 0. */
+  retimed: boolean;
 }
 
 /** `ffprobe` facts about a media file: does it carry audio, and how long are its streams. */
@@ -342,8 +373,10 @@ const VOICE_CHAINS: Record<VoiceFx, string> = {
 };
 
 /**
- * Plans the audio side of a timeline. Returns null when it changes nothing (no sound, and no voice on a source
- * that has audio); `sounds` come from the library, a missing file is an error naming the item.
+ * Plans the audio side of a timeline. Returns null when it changes nothing (no sound or music, and no voice on a source
+ * that has audio, and no retiming); `sounds` and music come from the library, a missing file is an error naming the
+ * item. With beats or slowmo the item times are mapped to the output (see src/shared/timemap.ts), and the plan always
+ * exists when the source has audio, because the clip audio itself is cut and stretched.
  */
 export async function planAudioFx(
   timeline: ClipTimeline,
@@ -351,14 +384,28 @@ export async function planAudioFx(
   sourcePath: string,
   libraryDir: string,
 ): Promise<AudioFx | null> {
-  const voiceCandidates = relativeItems(
-    timeline.items.filter((item): item is VoiceItem => item.kind === "voice"),
-    clip.start,
-    clip.end,
-  );
+  const timed = { ...clip, timeline };
+  const map = hasRetiming(timed) ? buildMainTimeMap(timed) : null;
+  const voiceItems = timeline.items.filter((item): item is VoiceItem => item.kind === "voice");
+  const voiceCandidates = map ? mapItems(voiceItems, map) : relativeItems(voiceItems, clip.start, clip.end);
   const sounds: PlannedSound[] = [];
   for (const item of timeline.items) {
     if (item.kind !== "sound") continue;
+    if (map) {
+      const pieces = map.rangeToOutput(item.start, item.end);
+      if (pieces.length === 0) continue;
+      const file = await requireLibraryFile(libraryDir, item.file, `Sound "${item.id}"`);
+      for (const piece of pieces) {
+        sounds.push({
+          file,
+          skip: piece.srcStart - item.start,
+          delay: piece.outStart,
+          length: piece.outEnd - piece.outStart,
+          volume: item.volume,
+        });
+      }
+      continue;
+    }
     const from = Math.max(item.start, clip.start);
     const to = Math.min(item.end, clip.end);
     if (to - from <= 1e-3) continue;
@@ -370,30 +417,98 @@ export async function planAudioFx(
       volume: item.volume,
     });
   }
-  if (voiceCandidates.length === 0 && sounds.length === 0) return null;
+  const music = await planMusic(timeline, clip, map, libraryDir);
+  if (!map && voiceCandidates.length === 0 && sounds.length === 0 && music.length === 0) return null;
   const { hasAudio } = await probeMedia(sourcePath);
   const voices = hasAudio ? voiceCandidates : [];
-  if (voices.length === 0 && sounds.length === 0) return null;
-  return { sourceAudio: hasAudio, voices, sounds };
+  if (voices.length === 0 && sounds.length === 0 && music.length === 0 && !(map && hasAudio)) return null;
+  return { sourceAudio: hasAudio, voices, sounds, music, retimed: map !== null };
+}
+
+/**
+ * Music beds cut to the clip. A bed that is cut by beats plays through: the span from where its first piece starts to
+ * where its last one ends, and beds of the same file that touch are one bed (one fade-out, at the end of the last).
+ */
+async function planMusic(
+  timeline: ClipTimeline,
+  clip: { start: number; end: number },
+  map: TimeMap | null,
+  libraryDir: string,
+): Promise<PlannedMusic[]> {
+  const spans: { file: string; skip: number; delay: number; length: number; volume: number }[] = [];
+  for (const item of timeline.items) {
+    if (item.kind !== "music") continue;
+    let span: { skip: number; delay: number; length: number } | null = null;
+    if (map) {
+      const pieces = map.rangeToOutput(item.start, item.end);
+      const first = pieces[0];
+      const last = pieces.at(-1);
+      if (first && last) {
+        span = { skip: first.srcStart - item.start, delay: first.outStart, length: last.outEnd - first.outStart };
+      }
+    } else {
+      const from = Math.max(item.start, clip.start);
+      const to = Math.min(item.end, clip.end);
+      if (to - from > 1e-3) span = { skip: from - item.start, delay: from - clip.start, length: to - from };
+    }
+    if (!span) continue;
+    spans.push({
+      ...span,
+      file: await requireLibraryFile(libraryDir, item.file, `Music "${item.id}"`),
+      volume: item.volume,
+    });
+  }
+  spans.sort((a, b) => a.delay - b.delay);
+  const beds: typeof spans = [];
+  for (const span of spans) {
+    const last = beds.at(-1);
+    if (last && last.file === span.file && span.delay <= last.delay + last.length + MUSIC_JOIN) {
+      last.length = Math.max(last.length, span.delay + span.length - last.delay);
+    } else {
+      beds.push({ ...span });
+    }
+  }
+  const planned: PlannedMusic[] = [];
+  for (const bed of beds) {
+    const { duration } = await probeMedia(bed.file);
+    planned.push({
+      file: bed.file,
+      skip: bed.skip,
+      delay: bed.delay,
+      length: bed.length,
+      volume: bed.volume,
+      loop: bed.skip + bed.length > duration + 0.05,
+      fade: Math.min(MUSIC_FADE_OUT, bed.length / 2),
+    });
+  }
+  return planned;
 }
 
 /**
  * Audio chains ending in `[aout]`: the clip audio (or silence) with voice distortion gated over its items, the
- * library sounds mixed on top, then a limiter. Sounds are inputs `firstSoundInput`, `firstSoundInput + 1`, ...
- * Every gate keeps the dry and wet branches the same length, so sync never moves.
+ * library sounds mixed on top, music beds ducked under the clip audio, then a limiter. Sounds are inputs
+ * `firstSoundInput`, `firstSoundInput + 1`, ..., music beds follow them. Every gate keeps the dry and wet branches
+ * the same length, so sync never moves. A retimed clip (beats, slowmo) reads its audio from `[ra]` (see
+ * `retimeAudioChains`) instead of input 0.
  */
 export function audioFxChains(audio: AudioFx, duration: number, firstSoundInput: number): string[] {
   const chains: string[] = [];
   const format = `aformat=sample_rates=${SAMPLE_RATE}:channel_layouts=stereo:sample_fmts=fltp`;
   chains.push(
     audio.sourceAudio
-      ? `[0:a:0]${format}[a0]`
+      ? `${audio.retimed ? "[ra]" : "[0:a:0]"}${format}[a0]`
       : `anullsrc=r=${SAMPLE_RATE}:cl=stereo,atrim=duration=${sec(duration)},${format}[a0]`,
   );
-  let mix = "[a0]";
-  const { voices } = audio;
+  const { voices, music } = audio;
+  // Each music bed is ducked by its own copy of the clip audio.
+  let base = "[a0]";
+  if (music.length > 0) {
+    chains.push(`[a0]asplit=${music.length + 1}[a0m]${music.map((_, j) => `[key${j}]`).join("")}`);
+    base = "[a0m]";
+  }
+  let mix = base;
   if (voices.length > 0) {
-    chains.push(`[a0]asplit=${voices.length + 1}[dry]${voices.map((_, i) => `[wet${i}]`).join("")}`);
+    chains.push(`${base}asplit=${voices.length + 1}[dry]${voices.map((_, i) => `[wet${i}]`).join("")}`);
     // Overlapping voice items would sum past 1; the dry branch only needs to be silent wherever any wet one plays.
     chains.push(`[dry]volume='max(0,1-(${voices.map(gate).join("+")}))':eval=frame[dryg]`);
     voices.forEach((voice, i) => {
@@ -413,13 +528,132 @@ export function audioFxChains(audio: AudioFx, duration: number, firstSoundInput:
         `asetpts=PTS-STARTPTS,volume=${sec(sound.volume)}${delay > 0 ? `,adelay=${delay}:all=1` : ""}[snd${i}]`,
     );
   });
-  const inputs = audio.sounds.length + 1;
-  const sounds = audio.sounds.map((_, i) => `[snd${i}]`).join("");
+  const firstMusicInput = firstSoundInput + audio.sounds.length;
+  music.forEach((bed, j) => {
+    const delay = Math.round(bed.delay * 1000);
+    chains.push(
+      `[${firstMusicInput + j}:a:0]${format},atrim=start=${sec(bed.skip)}:duration=${sec(bed.length)},` +
+        `asetpts=PTS-STARTPTS,volume=${sec(bed.volume)},afade=t=out:st=${sec(bed.length - bed.fade)}:d=${sec(bed.fade)}` +
+        `${delay > 0 ? `,adelay=${delay}:all=1` : ""}[mus${j}]`,
+    );
+    chains.push(`[mus${j}][key${j}]sidechaincompress=${DUCK}[duck${j}]`);
+  });
+  const inputs = audio.sounds.length + music.length + 1;
+  const layers = audio.sounds.map((_, i) => `[snd${i}]`).join("") + music.map((_, j) => `[duck${j}]`).join("");
   chains.push(
     inputs > 1
-      ? `${mix}${sounds}amix=inputs=${inputs}:normalize=0:duration=first:dropout_transition=0,${LIMITER}[aout]`
+      ? `${mix}${layers}amix=inputs=${inputs}:normalize=0:duration=first:dropout_transition=0,${LIMITER}[aout]`
       : `${mix}${LIMITER}[aout]`,
   );
+  return chains;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Retiming: beats and slowmo (the clip pass is cut out of the source piece by piece)
+// ---------------------------------------------------------------------------------------------
+
+/** One stretch of the source that plays at one speed, as the clip pass encodes it. */
+export interface RetimePiece {
+  /** Source seconds to seek to, and how many source seconds to read. */
+  srcStart: number;
+  srcLength: number;
+  rate: number;
+  /** Output frames and the output seconds they take (`frames / fps`); picture and sound are cut to exactly this. */
+  frames: number;
+  length: number;
+  /** This piece continues the previous one in the source (a speed change inside one take): no edge fade between them. */
+  joinsPrevious: boolean;
+}
+
+export interface RetimePlan {
+  /** Pieces in play order; the clip pass reads piece `i` from ffmpeg input `i`. */
+  pieces: RetimePiece[];
+  /** Length of the clip pass, seconds. */
+  duration: number;
+}
+
+/** `30000/1001` or `30` as a number. */
+function fpsValue(fps: string): number {
+  const [a, b] = fps.split("/");
+  return Number(a) / (b === undefined ? 1 : Number(b));
+}
+
+/**
+ * The pieces of the clip pass, or null when the clip plays from start to end at normal speed (then nothing here is
+ * used and the graph is the plain one). Frame counts come from the cumulative output time, so every join lands within
+ * half a frame of where the time map says and errors never add up.
+ */
+export function planRetime(
+  timeline: ClipTimeline,
+  clip: { start: number; end: number },
+  fps: string,
+): RetimePlan | null {
+  const timed = { ...clip, timeline };
+  if (!hasRetiming(timed)) return null;
+  const map = buildMainTimeMap(timed);
+  const rate = fpsValue(fps);
+  const pieces: RetimePiece[] = [];
+  let framesBefore = 0;
+  for (const segment of map.segments) {
+    const srcLength = segment.srcEnd - segment.srcStart;
+    const framesAfter = Math.round((segment.outStart + srcLength / segment.rate) * rate);
+    const frames = framesAfter - framesBefore;
+    framesBefore = framesAfter;
+    if (frames <= 0) continue;
+    const previous = pieces.at(-1);
+    pieces.push({
+      srcStart: segment.srcStart,
+      srcLength,
+      rate: segment.rate,
+      frames,
+      length: frames / rate,
+      joinsPrevious:
+        previous !== undefined && Math.abs(previous.srcStart + previous.srcLength - segment.srcStart) < 1e-3,
+    });
+  }
+  return { pieces, duration: map.duration };
+}
+
+/** Picture of the clip pass: each piece sped or slowed, put on the frame grid, cut to its frame count, then joined into `[rv]`. */
+export function retimeVideoChains(plan: RetimePlan, fps: string): string[] {
+  const chains = plan.pieces.map((piece, i) => {
+    const speed = piece.rate === 1 ? "setpts=PTS-STARTPTS" : `setpts=(PTS-STARTPTS)/${Number(piece.rate.toFixed(6))}`;
+    // tpad only matters when the read range came up a frame short; trim then cuts every piece to its exact length.
+    return (
+      `[${i}:v]${speed},fps=${fps}:start_time=0,tpad=stop_mode=clone:stop=${piece.frames},` +
+      `trim=end_frame=${piece.frames},setpts=PTS-STARTPTS[rp${i}]`
+    );
+  });
+  chains.push(`${plan.pieces.map((_, i) => `[rp${i}]`).join("")}concat=n=${plan.pieces.length}:v=1:a=0[rv]`);
+  return chains;
+}
+
+/** `atempo` takes 0.5..100 (older builds) so a slower speed is two steps. */
+function tempoFilter(rate: number): string {
+  if (rate === 1) return "";
+  const r = (v: number) => Number(v.toFixed(6));
+  return rate >= 0.5 ? `atempo=${r(rate)},` : `atempo=0.5,atempo=${r(rate / 0.5)},`;
+}
+
+/**
+ * Sound of the clip pass: each piece slowed with `atempo`, padded or cut to its length, faded for a few ms at the cuts
+ * (not inside one take), then joined into `[ra]`. Only for a source with audio.
+ */
+export function retimeAudioChains(plan: RetimePlan): string[] {
+  const format = `aformat=sample_rates=${SAMPLE_RATE}:channel_layouts=stereo:sample_fmts=fltp`;
+  const last = plan.pieces.length - 1;
+  const chains = plan.pieces.map((piece, i) => {
+    const fades: string[] = [];
+    if (i === 0 || !piece.joinsPrevious) fades.push(`afade=t=in:d=${EDGE_FADE}`);
+    if (i === last || !plan.pieces[i + 1]!.joinsPrevious) {
+      fades.push(`afade=t=out:st=${sec(Math.max(0, piece.length - EDGE_FADE))}:d=${EDGE_FADE}`);
+    }
+    return (
+      `[${i}:a:0]${format},asetpts=PTS-STARTPTS,${tempoFilter(piece.rate)}apad,atrim=duration=${sec(piece.length)},` +
+      `asetpts=PTS-STARTPTS${fades.map((fade) => `,${fade}`).join("")}[rap${i}]`
+    );
+  });
+  chains.push(`${plan.pieces.map((_, i) => `[rap${i}]`).join("")}concat=n=${plan.pieces.length}:v=0:a=1[ra]`);
   return chains;
 }
 

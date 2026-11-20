@@ -1,5 +1,5 @@
 import type { AiCommandPreset, AiMode, PublicSettings, SettingValues } from "../../core/settings";
-import type { LlmEffort } from "../../shared/settings";
+import type { LlmEffort, SpeakerEngine } from "../../shared/settings";
 
 export type { AiCommandPreset, AiMode };
 
@@ -25,6 +25,10 @@ export interface Draft {
   socialModel: string;
   highlightEffort: LlmEffort;
   autoeditEffort: LlmEffort;
+  planModel: string;
+  reviewModel: string;
+  planEffort: LlmEffort;
+  reviewEffort: LlmEffort;
   llmBaseUrl: string;
   apiKey: string;
   clearApiKey: boolean;
@@ -34,11 +38,21 @@ export interface Draft {
   /** The guidance text as shown in the editor: the saved prompt, or the built-in default when none is saved. */
   highlightPrompt: string;
   socialPrompt: string;
+  /** The story planner's guidance as shown in the editor (saved text, or the built-in default). */
+  planPrompt: string;
   advancedMode: boolean;
   advEvents: boolean;
   advQualityChecks: boolean;
   /** Loudness the quality checks expect, in LUFS. */
   advLoudnessTarget: number;
+  advSpeakers: SpeakerEngine;
+  advStoryPlan: boolean;
+  advReview: boolean;
+  /** Notes the planner and critics always read. */
+  advRules: string;
+  /** Only what the user typed: the saved ElevenLabs key never reaches the browser. */
+  elevenLabsApiKey: string;
+  clearElevenLabsApiKey: boolean;
 }
 
 export function draftFrom(settings: SettingsResponse): Draft {
@@ -52,6 +66,10 @@ export function draftFrom(settings: SettingsResponse): Draft {
     socialModel: values.socialModel,
     highlightEffort: values.highlightEffort,
     autoeditEffort: values.autoeditEffort,
+    planModel: values.planModel,
+    reviewModel: values.reviewModel,
+    planEffort: values.planEffort,
+    reviewEffort: values.reviewEffort,
     llmBaseUrl: values.llmBaseUrl,
     apiKey: "",
     clearApiKey: false,
@@ -60,10 +78,17 @@ export function draftFrom(settings: SettingsResponse): Draft {
     renderJobs: values.renderJobs,
     highlightPrompt: values.highlightPrompt || settings.defaults.highlightPrompt,
     socialPrompt: values.socialPrompt || settings.defaults.socialPrompt,
+    planPrompt: values.planPrompt || settings.defaults.planPrompt,
     advancedMode: values.advancedMode,
     advEvents: values.advEvents,
     advQualityChecks: values.advQualityChecks,
     advLoudnessTarget: values.advLoudnessTarget,
+    advSpeakers: values.advSpeakers,
+    advStoryPlan: values.advStoryPlan,
+    advReview: values.advReview,
+    advRules: values.advRules,
+    elevenLabsApiKey: "",
+    clearElevenLabsApiKey: false,
   };
 }
 
@@ -76,10 +101,10 @@ export function buildPatch(draft: Draft, settings: SettingsResponse): SettingsPa
   if (free("llmCommandPreset") && draft.llmCommandPreset !== values.llmCommandPreset)
     patch.llmCommandPreset = draft.llmCommandPreset;
   if (free("llmModel") && draft.llmModel.trim() !== values.llmModel) patch.llmModel = draft.llmModel;
-  for (const field of ["highlightModel", "autoeditModel", "socialModel"] as const) {
+  for (const field of ["highlightModel", "autoeditModel", "socialModel", "planModel", "reviewModel"] as const) {
     if (free(field) && draft[field].trim() !== values[field]) patch[field] = draft[field].trim();
   }
-  for (const field of ["highlightEffort", "autoeditEffort"] as const) {
+  for (const field of ["highlightEffort", "autoeditEffort", "planEffort", "reviewEffort"] as const) {
     if (free(field) && draft[field] !== values[field]) patch[field] = draft[field];
   }
   if (free("llmBaseUrl") && draft.llmBaseUrl.trim().replace(/\/+$/, "") !== values.llmBaseUrl)
@@ -92,12 +117,18 @@ export function buildPatch(draft: Draft, settings: SettingsResponse): SettingsPa
   if (free("defaultLanguage") && draft.defaultLanguage !== values.defaultLanguage)
     patch.defaultLanguage = draft.defaultLanguage;
   if (free("renderJobs") && draft.renderJobs !== values.renderJobs) patch.renderJobs = draft.renderJobs;
-  for (const field of ["advancedMode", "advEvents", "advQualityChecks"] as const) {
+  for (const field of ["advancedMode", "advEvents", "advQualityChecks", "advStoryPlan", "advReview"] as const) {
     if (free(field) && draft[field] !== values[field]) patch[field] = draft[field];
   }
   if (free("advLoudnessTarget") && draft.advLoudnessTarget !== values.advLoudnessTarget)
     patch.advLoudnessTarget = draft.advLoudnessTarget;
-  for (const field of ["highlightPrompt", "socialPrompt"] as const) {
+  if (free("advSpeakers") && draft.advSpeakers !== values.advSpeakers) patch.advSpeakers = draft.advSpeakers;
+  if (free("advRules") && draft.advRules.trim() !== values.advRules.trim()) patch.advRules = draft.advRules;
+  if (free("elevenLabsApiKey")) {
+    if (draft.elevenLabsApiKey !== "") patch.elevenLabsApiKey = draft.elevenLabsApiKey;
+    else if (draft.clearElevenLabsApiKey) patch.elevenLabsApiKey = "";
+  }
+  for (const field of ["highlightPrompt", "socialPrompt", "planPrompt"] as const) {
     const fallback = settings.defaults[field];
     if (draft[field].trim() === (values[field] || fallback).trim()) continue;
     // Text equal to the built-in default is saved as "" so a later improvement of the default reaches the user.
