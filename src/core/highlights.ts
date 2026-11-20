@@ -1,4 +1,4 @@
-import type { HighlightEngine, LoudnessEnvelope, ProjectOptions, Segment, Transcript } from "../shared/types";
+import type { HighlightEngine, LoudnessEnvelope, ProjectOptions, Segment, Transcript, Word } from "../shared/types";
 import { chatJson, type ChatMessage } from "./llm";
 import { DEFAULT_HIGHLIGHT_GUIDANCE } from "./prompts";
 import { getSettings, llmConfigured } from "./settings";
@@ -34,6 +34,16 @@ const SNAP_SECONDS = 3;
 const NMS_OVERLAP = 0.3;
 const LOUD_MARKER_DB = 9;
 const MAX_TRANSCRIPT_CHUNK = 12_000;
+/**
+ * Whisper often emits one segment for a minute of fast talk (on real streams, 40-60% of spoken time sat in segments
+ * over 15 s). The AI cannot place a clip edge or feel pacing inside such a blob, so the transcript it reads is split at
+ * word timestamps into lines of at most this length.
+ */
+const MAX_LINE_SECONDS = 8;
+/** A pause between words this long always starts a new line: it usually marks a beat (reaction, punchline). */
+const LINE_PAUSE_SECONDS = 1;
+/** Identical lines closer than this are one repeated line: mostly Whisper looping on music or silence. */
+const REPEAT_GAP_SECONDS = 10;
 const MAX_TITLE = 60;
 const FALLBACK_SCORE_SCALE = 4.9;
 const INTRO_SECONDS = 10;
@@ -571,14 +581,75 @@ function heuristicResult(timeline: Timeline, options: ProjectOptions): Highlight
   return { engine: "heuristic", candidates, warnings: [], requestedClips: options.clipCount };
 }
 
+interface TranscriptLine {
+  start: number;
+  end: number;
+  text: string;
+  /** How many identical consecutive lines this one stands for. */
+  repeats: number;
+}
+
+/** A long segment as lines of at most MAX_LINE_SECONDS, cut at pauses and sentence ends; short ones stay whole. */
+function splitSegment(segment: Segment): TranscriptLine[] {
+  const words = segment.words.filter((word) => word.text.trim() !== "");
+  if (segment.end - segment.start <= MAX_LINE_SECONDS || words.length < 2) {
+    return [{ start: segment.start, end: segment.end, text: segment.text.trim(), repeats: 1 }];
+  }
+  const lines: TranscriptLine[] = [];
+  let current: Word[] = [];
+  const flush = () => {
+    if (!current.length) return;
+    const text = current.map((word) => word.text.trim()).join(" ");
+    lines.push({ start: current[0]!.start, end: current.at(-1)!.end, text, repeats: 1 });
+    current = [];
+  };
+  for (const word of words) {
+    const last = current.at(-1);
+    if (last && (word.start - last.end >= LINE_PAUSE_SECONDS || word.end - current[0]!.start > MAX_LINE_SECONDS))
+      flush();
+    current.push(word);
+    // Sentence end: break once the line has some length, so a line reads as one thought.
+    if (/[.!?]$/.test(word.text.trim()) && word.end - current[0]!.start >= 3) flush();
+  }
+  flush();
+  return lines;
+}
+
+const normalizeLine = (text: string) =>
+  text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+
+/** Consecutive identical lines (Whisper repeating itself) as one line with a count. */
+function collapseRepeats(lines: TranscriptLine[]): TranscriptLine[] {
+  const out: TranscriptLine[] = [];
+  for (const line of lines) {
+    const last = out.at(-1);
+    const key = normalizeLine(line.text);
+    if (last && key !== "" && key === normalizeLine(last.text) && line.start - last.end <= REPEAT_GAP_SECONDS) {
+      last.end = Math.max(last.end, line.end);
+      last.repeats += line.repeats;
+    } else {
+      out.push({ ...line });
+    }
+  }
+  return out;
+}
+
 export function formatTranscript(
   transcript: Transcript,
   loudness: LoudnessEnvelope | null,
   range?: { from: number; to: number },
 ): string {
-  const segments = transcript.segments
-    .filter((segment) => !range || (segment.end > range.from && segment.start < range.to))
-    .sort((a, b) => a.start - b.start);
+  const inRange = (item: { start: number; end: number }) => !range || (item.end > range.from && item.start < range.to);
+  const segments = collapseRepeats(
+    transcript.segments
+      .filter(inRange)
+      .sort((a, b) => a.start - b.start)
+      .flatMap(splitSegment)
+      .filter(inRange),
+  );
 
   let baseline: number | null = null;
   let envelopeEnd = 0;
@@ -631,8 +702,9 @@ export function formatTranscript(
       if (label) lines.push(`[${formatTime(cursor)} -> ${formatTime(segment.start)}] (no speech, ${label})`);
     }
     const label = loudLabel(segment.start, segment.end);
+    const notes = [segment.repeats > 1 ? `repeated ${segment.repeats}x` : null, label].filter(Boolean).join(", ");
     lines.push(
-      `[${formatTime(segment.start)} -> ${formatTime(segment.end)}] ${segment.text.trim()}${label ? ` (${label})` : ""}`,
+      `[${formatTime(segment.start)} -> ${formatTime(segment.end)}] ${segment.text}${notes ? ` (${notes})` : ""}`,
     );
     cursor = Math.max(cursor, segment.end);
   }
@@ -835,6 +907,7 @@ export function llmPrompt(
     `Each clip must be between ${options.minDuration} and ${options.maxDuration} seconds long.`,
     "All times are seconds from the start of the video and must come from the transcript timestamps below. start must be less than end.",
     "Transcript lines show timestamps as [MM:SS.s -> MM:SS.s] (H:MM:SS.s on videos an hour or longer). Give start/end either as plain seconds or in that same MM:SS.s / H:MM:SS.s format.",
+    'A line marked "repeated Nx" is usually a transcription glitch over music or game sound, not real speech. "LOUD +NdB" marks audio that much louder than the video\'s usual level (shouting, screaming, explosions).',
     'Reply with JSON only, no prose: {"clips":[{"start":number,"end":number,"title":string,"reason":string,"score":number}]} where score is 0-100.',
     "",
     "Transcript chunk:",

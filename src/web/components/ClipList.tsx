@@ -31,6 +31,25 @@ const SOURCE_LABEL: Record<ClipSource, string> = {
   manual: "Manual",
 };
 
+/**
+ * What a clip's score means depends on who picked it, so the two must not be read as one scale: an AI score is the
+ * model's own 0-100 judgement (mixed 70/30 with loudness), a loudness score is relative to the loudest moment of this
+ * video (its best window is always 95). Manual clips have no score.
+ */
+const SCORE_KIND: Record<ClipSource, { label: string; title: string } | null> = {
+  llm: {
+    label: "AI",
+    title: "AI score: how good the AI judged this moment (0-100), mixed with loudness. 50+ is worth posting.",
+  },
+  agent: { label: "AI", title: "AI score: how good the AI agent judged this moment (0-100)." },
+  heuristic: {
+    label: "Loud",
+    title:
+      "Loudness score: relative to the loudest moment in this video, which always scores 95. Not comparable to AI scores.",
+  },
+  manual: null,
+};
+
 export function sortClips(clips: Clip[], sort: ClipSort): Clip[] {
   return [...clips].sort((a, b) => (sort === "time" ? a.start - b.start : b.score - a.score || a.start - b.start));
 }
@@ -172,9 +191,14 @@ function ClipCard({
             {fmtTime(clip.start)} - {fmtTime(clip.end)}
           </span>
           <span>{(clip.end - clip.start).toFixed(0)}s</span>
-          <Badge tone={clip.score >= 80 ? "good" : clip.score >= 60 ? "info" : "neutral"} title="Highlight score">
-            {Math.round(clip.score)}
-          </Badge>
+          {SCORE_KIND[clip.source] && (
+            <Badge
+              tone={clip.score >= 80 ? "good" : clip.score >= 60 ? "info" : "neutral"}
+              title={SCORE_KIND[clip.source]!.title}
+            >
+              {SCORE_KIND[clip.source]!.label} {Math.round(clip.score)}
+            </Badge>
+          )}
           <Badge tone={clip.source === "manual" ? "warn" : "neutral"}>{SOURCE_LABEL[clip.source]}</Badge>
         </span>
         <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400">

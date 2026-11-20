@@ -322,4 +322,39 @@ describe("formatTranscript", () => {
     expect(text).toContain("oh my god");
     expect(text).not.toContain("wait");
   });
+
+  test("splits a long segment at word pauses and the length cap", () => {
+    // 20 s of speech: words every 0.5 s, with a 2 s pause after "beat".
+    const words = [
+      ...Array.from({ length: 12 }, (_, i) => ({ text: `w${i}`, start: i * 0.5, end: i * 0.5 + 0.4 })),
+      { text: "beat", start: 6, end: 6.4 },
+      ...Array.from({ length: 24 }, (_, i) => ({ text: `x${i}`, start: 8.4 + i * 0.5, end: 8.8 + i * 0.5 })),
+    ];
+    const long: Segment = { start: 0, end: 20.3, text: words.map((word) => word.text).join(" "), words };
+    const lines = formatTranscript({ language: "en", model: "test", segments: [long] }, null).split("\n");
+    expect(lines[0]).toStartWith("[00:00.0 -> 00:06.4] w0 ");
+    expect(lines[0]).toEndWith(" beat");
+    expect(lines[1]).toStartWith("[00:08.4 -> ");
+    for (const line of lines) {
+      const [, from, to] = /\[00:(\d+\.\d) -> 00:(\d+\.\d)\]/.exec(line)!;
+      expect(Number(to) - Number(from)).toBeLessThanOrEqual(8);
+    }
+    expect(lines.join(" ")).toContain("x23");
+  });
+
+  test("collapses a looping line into one with a repeat count", () => {
+    const text = formatTranscript(
+      transcript([
+        { start: 1, end: 2, text: "Aku ingin menjelaskan orang." },
+        { start: 2.5, end: 3, text: "aku ingin menjelaskan orang" },
+        { start: 4, end: 5, text: "Aku ingin menjelaskan orang." },
+        { start: 6, end: 7, text: "Stay down!" },
+      ]),
+      null,
+    );
+    expect(text.split("\n")).toEqual([
+      "[00:01.0 -> 00:05.0] Aku ingin menjelaskan orang. (repeated 3x)",
+      "[00:06.0 -> 00:07.0] Stay down!",
+    ]);
+  });
 });
