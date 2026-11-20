@@ -166,15 +166,62 @@ function LibraryDialog({ options, onClose }: { options: LibraryOpenOptions | nul
 }
 
 function LibraryBody({ options, onClose }: { options: LibraryOpenOptions; onClose: () => void }) {
-  const { items, loaded, error, upsert } = useLibrary();
+  const { items, loaded, error, upsert, drop } = useLibrary();
   const [tab, setTab] = useState<LibraryKind>(options.kind ?? "sound");
   const kind = options.kind ?? tab;
   const [uploads, setUploads] = useState<UploadState[]>([]);
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const nextUpload = useRef(1);
+  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
+  const [deleting, setDeleting] = useState(false);
+  const [bulkProblems, setBulkProblems] = useState<string[]>([]);
 
   const shown = items.filter((i) => i.kind === kind);
+  const chosen = shown.filter((i) => selected.has(i.file));
+
+  const toggleSelected = (file: string, on: boolean) =>
+    setSelected((all) => {
+      const next = new Set(all);
+      if (on) next.add(file);
+      else next.delete(file);
+      return next;
+    });
+
+  const switchTab = (k: LibraryKind) => {
+    setTab(k);
+    setSelected(new Set());
+    setBulkProblems([]);
+  };
+
+  /** Deletes every selected item of the shown kind; items still used by a clip stay selected with their reason. */
+  const removeSelected = async () => {
+    const targets = chosen;
+    if (targets.length === 0) return;
+    const noun = targets.length === 1 ? KIND_LABEL[kind].singular : KIND_LABEL[kind].plural.toLowerCase();
+    if (!window.confirm(`Delete ${targets.length} ${noun} from the library?`)) return;
+    setDeleting(true);
+    setBulkProblems([]);
+    const problems: string[] = [];
+    const failed = new Set<string>();
+    const queue = [...targets];
+    // A few requests at a time: the server checks every project for each file, so one-by-one is slow.
+    const worker = async () => {
+      for (let item = queue.shift(); item; item = queue.shift()) {
+        try {
+          await api.deleteLibraryItem(item.file);
+          drop(item.file);
+        } catch (e) {
+          failed.add(item.file);
+          problems.push(`${item.name}: ${errorMessage(e)}`);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, targets.length) }, worker));
+    setSelected(failed);
+    setBulkProblems(problems);
+    setDeleting(false);
+  };
 
   const patchUpload = (id: number, patch: Partial<UploadState>) =>
     setUploads((all) => all.map((u) => (u.id === id ? { ...u, ...patch } : u)));
@@ -216,7 +263,7 @@ function LibraryBody({ options, onClose }: { options: LibraryOpenOptions; onClos
               role="tab"
               type="button"
               aria-selected={tab === k}
-              onClick={() => setTab(k)}
+              onClick={() => switchTab(k)}
               className={cn(
                 "flex-1 border-b-2 px-3 py-2 text-sm font-medium transition-colors",
                 tab === k ? "border-indigo-400 text-white" : "border-transparent text-zinc-400 hover:text-zinc-200",
@@ -321,18 +368,91 @@ function LibraryBody({ options, onClose }: { options: LibraryOpenOptions; onClos
             No {KIND_LABEL[kind].plural.toLowerCase()} yet. Upload one; it is shared by all your projects.
           </p>
         ) : (
-          <ul className="flex flex-col gap-2" aria-label={KIND_LABEL[kind].plural}>
-            {shown.map((item) => (
-              <LibraryRow key={item.file} item={item} onPick={options.onPick ? () => picked(item) : null} />
-            ))}
-          </ul>
+          <>
+            <div className="flex flex-wrap items-center gap-3 border-b border-zinc-800 pb-2">
+              <label className="flex cursor-pointer items-center gap-1.5 text-xs text-zinc-300">
+                <input
+                  type="checkbox"
+                  ref={(el) => {
+                    if (el) el.indeterminate = chosen.length > 0 && chosen.length < shown.length;
+                  }}
+                  checked={chosen.length === shown.length}
+                  disabled={deleting}
+                  onChange={() =>
+                    setSelected(chosen.length < shown.length ? new Set(shown.map((i) => i.file)) : new Set())
+                  }
+                  className="size-4"
+                />
+                Select all
+              </label>
+              <span className="flex-1 text-xs text-zinc-400 tabular-nums">
+                {chosen.length > 0 && `${chosen.length} of ${shown.length} selected`}
+              </span>
+              <Button
+                variant="danger"
+                small
+                disabled={chosen.length === 0 || deleting}
+                onClick={() => void removeSelected()}
+              >
+                {deleting ? (
+                  <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                ) : (
+                  <Trash2 className="size-3.5" aria-hidden />
+                )}
+                Delete selected
+              </Button>
+            </div>
+            {bulkProblems.length > 0 && (
+              <div role="alert" className="flex flex-col gap-1 text-xs text-red-300">
+                <span className="flex items-center gap-2">
+                  <span className="flex-1">{bulkProblems.length} could not be deleted (they stay selected):</span>
+                  <button
+                    type="button"
+                    onClick={() => setBulkProblems([])}
+                    className="text-zinc-400 hover:text-zinc-100"
+                    aria-label="Dismiss delete errors"
+                  >
+                    <X className="size-3.5" aria-hidden />
+                  </button>
+                </span>
+                <ul className="max-h-24 list-disc overflow-y-auto pl-5">
+                  {bulkProblems.map((p, i) => (
+                    // oxlint-disable-next-line react/no-array-index-key -- a static list until dismissed; names may repeat
+                    <li key={i}>{p}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <ul className="flex flex-col gap-2" aria-label={KIND_LABEL[kind].plural}>
+              {shown.map((item) => (
+                <LibraryRow
+                  key={item.file}
+                  item={item}
+                  selected={selected.has(item.file)}
+                  onSelect={deleting ? null : (on) => toggleSelected(item.file, on)}
+                  onPick={options.onPick ? () => picked(item) : null}
+                />
+              ))}
+            </ul>
+          </>
         )}
       </div>
     </div>
   );
 }
 
-function LibraryRow({ item, onPick }: { item: LibraryItem; onPick: (() => void) | null }) {
+function LibraryRow({
+  item,
+  selected,
+  onSelect,
+  onPick,
+}: {
+  item: LibraryItem;
+  selected: boolean;
+  /** Null while a bulk delete runs. */
+  onSelect: ((on: boolean) => void) | null;
+  onPick: (() => void) | null;
+}) {
   const { upsert, drop } = useLibrary();
   const [draft, setDraft] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -365,8 +485,21 @@ function LibraryRow({ item, onPick }: { item: LibraryItem; onPick: (() => void) 
   };
 
   return (
-    <li className="flex flex-col gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 p-2">
+    <li
+      className={cn(
+        "flex flex-col gap-1.5 rounded-lg border bg-zinc-950 p-2",
+        selected ? "border-indigo-400/70" : "border-zinc-800",
+      )}
+    >
       <div className="flex items-center gap-3">
+        <input
+          type="checkbox"
+          checked={selected}
+          disabled={!onSelect}
+          onChange={(e) => onSelect?.(e.target.checked)}
+          aria-label={`Select ${item.name}`}
+          className="size-4 shrink-0"
+        />
         <LibraryPreview item={item} />
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <input
@@ -411,6 +544,18 @@ function LibraryRow({ item, onPick }: { item: LibraryItem; onPick: (() => void) 
   );
 }
 
+/** The library preview playing right now; starting another one pauses it so previews never overlap. */
+let playingPreview: HTMLMediaElement | null = null;
+
+function previewStarted(el: HTMLMediaElement) {
+  if (playingPreview && playingPreview !== el) playingPreview.pause();
+  playingPreview = el;
+}
+
+function previewStopped(el: HTMLMediaElement) {
+  if (playingPreview === el) playingPreview = null;
+}
+
 /** Play button for a sound, image thumbnail for a sticker, poster frame (click to play) for a video. */
 function LibraryPreview({ item }: { item: LibraryItem }) {
   const [playing, setPlaying] = useState(false);
@@ -449,9 +594,18 @@ function LibraryPreview({ item }: { item: LibraryItem }) {
             ref={audio}
             src={url}
             preload="none"
-            onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
-            onEnded={() => setPlaying(false)}
+            onPlay={(e) => {
+              previewStarted(e.currentTarget);
+              setPlaying(true);
+            }}
+            onPause={(e) => {
+              previewStopped(e.currentTarget);
+              setPlaying(false);
+            }}
+            onEnded={(e) => {
+              previewStopped(e.currentTarget);
+              setPlaying(false);
+            }}
           />
           <Music className="absolute size-6 text-zinc-600" aria-hidden />
         </>
@@ -463,9 +617,18 @@ function LibraryPreview({ item }: { item: LibraryItem }) {
           preload="metadata"
           playsInline
           className="size-full object-cover"
-          onPlay={() => setPlaying(true)}
-          onPause={() => setPlaying(false)}
-          onEnded={() => setPlaying(false)}
+          onPlay={(e) => {
+            previewStarted(e.currentTarget);
+            setPlaying(true);
+          }}
+          onPause={(e) => {
+            previewStopped(e.currentTarget);
+            setPlaying(false);
+          }}
+          onEnded={(e) => {
+            previewStopped(e.currentTarget);
+            setPlaying(false);
+          }}
         />
       )}
       <span className="absolute grid size-7 place-items-center rounded-full bg-black/60">
