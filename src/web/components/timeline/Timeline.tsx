@@ -43,7 +43,7 @@ import {
 } from "../../../shared/types";
 import { api, errorMessage, libraryFileError, libraryNameOf, uploadLibraryFile } from "../../lib/api";
 import { clamp, cn } from "../../lib/format";
-import type { ClipEdit } from "../../lib/hooks";
+import { clipJobBusy, type ClipEdit } from "../../lib/hooks";
 import { usePlayer, type Player } from "../../lib/player";
 import { useVideoPoster } from "../../lib/posters";
 import {
@@ -261,7 +261,8 @@ export function Timeline({
   const items = clip.timeline.items;
   const teaser = clip.timeline.teaser;
   const length = clip.end - clip.start;
-  const locked = clip.render.status === "queued" || clip.render.status === "rendering";
+  const jobBusy = clipJobBusy(clip);
+  const locked = clip.render.status === "queued" || clip.render.status === "rendering" || jobBusy !== null;
 
   // The intro and outro sit on the same time scale, before the clip's 0 s and after its end.
   const introFile = clip.settings.intro;
@@ -1250,7 +1251,7 @@ export function Timeline({
             rendered.
           </span>
         )}
-        {locked && <span className="text-amber-300">Locked while this clip is rendering.</span>}
+        {locked && <span className="text-amber-300">{jobBusy ?? "Locked while this clip is rendering."}</span>}
       </footer>
     </section>
   );

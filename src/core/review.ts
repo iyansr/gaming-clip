@@ -10,8 +10,19 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { buildTimeMap, type TimeMap } from "../shared/timemap";
-import type { Clip, ClipQa, ClipReview, Project, ReviewCritic, ReviewFault, Transcript, Word } from "../shared/types";
+import { buildCues, getCaptionStyle } from "../shared/captions";
+import { buildMainTimeMap, buildTimeMap, hasRetiming, mapWords, type TimeMap } from "../shared/timemap";
+import {
+  BEAT_TREATMENTS,
+  type Clip,
+  type ClipQa,
+  type ClipReview,
+  type Project,
+  type ReviewCritic,
+  type ReviewFault,
+  type Transcript,
+  type Word,
+} from "../shared/types";
 import { LIBRARY_DIR, projectPaths } from "./config";
 import { type ContactSheet, makeContactSheets } from "./contactsheet";
 import { probeMedia, requireLibraryFile } from "./fx";
@@ -50,6 +61,9 @@ const NOT_FIXABLE_BY_EDIT = new Set(["loudness", "truePeak"]);
 const ATTEMPTS = 2;
 const MAX_CRITIC_FAULTS = 5;
 const MAX_JUDGE_FAULTS = 8;
+/** Faults no lever can fix that one critic may list, and the most kept for a review. */
+const MAX_CRITIC_UNFIXABLE = 5;
+const MAX_UNFIXABLE = 8;
 const MAX_DETAIL = 400;
 /** A QA fault and a judge fault this close (output seconds) are one fault. */
 const SAME_FAULT = 0.5;
@@ -60,6 +74,9 @@ const LINE_WORDS = 14;
 
 /** Starts the detail of a fault that only says a critic gave no usable answer; shown, but not sent to the planner. */
 const UNUSABLE = "No usable answer: ";
+/** Stored with a review of a clip whose hand-edited timeline the planner may not replace. */
+const HAND_EDITED =
+  "This clip has a hand-edited timeline, so the review ran one round and did not re-plan it: the faults are listed for you to fix by hand.";
 
 const CRITICS = ["story", "captions", "technical"] as const;
 type Critic = (typeof CRITICS)[number];
@@ -69,39 +86,52 @@ const FAULT_CRITICS = new Set<unknown>(["story", "captions", "technical", "qa"])
 // Prompts
 // ---------------------------------------------------------------------------------------------
 
-const CRITIC_INTRO = `You review a finished vertical short (9:16, made from a gaming stream) before it is posted. You see the rendered result only: picture grids, the words as spoken in output order, and measured numbers. Judge what you can see and read; if the material does not allow a judgement, answer "unknown" instead of guessing. Report only concrete faults that a different edit could fix. Never praise, never pad.`;
+/**
+ * What the editor (the AI planner that gets the faults back) can change and what it cannot. Every critic and the judge
+ * get it: a fault about something outside the levers is a loop that cannot end, so it goes to "unfixable" instead.
+ */
+const EDITOR_LEVERS = `What can be fixed. The editor that reads your faults is an AI planner. It can only: choose which source ranges (beats) play and in what order (cut, shorten, extend, reorder, drop a part, open on the loudest moment, move the reaction or payoff); give a beat one treatment out of ${BEAT_TREATMENTS.join(", ")} (cold_grade and warm_grade are whole-look grades, banner is a short text line, music picks a music mood); and nothing else. It cannot change: caption wording, spelling, timing, size, colour or position (captions are generated from what was said); the layout, the crop, the facecam position or size, framing; picture quality, resolution or the colour of the source footage; the audio mix; what happened on stream.`;
+
+const CRITIC_INTRO = `You review a finished vertical short (9:16, made from a gaming stream) before it is posted. You see the rendered result only: picture grids, the words as spoken in output order, and measured numbers. Judge what you can see and read; if the material does not allow a judgement, answer "unknown" instead of guessing. Never praise, never pad.
+
+${EDITOR_LEVERS}
+
+A fault is a concrete problem that those levers can fix; its detail says which part to cut, move or treat. A problem the levers cannot fix is not a fault: list it under "unfixable" (it is shown to the user, it is not sent to the editor and it does not fail the short).`;
 
 const RUBRICS: Record<Critic, string> = {
   story: `You are the STORY critic. Rubric:
 - The first 3 seconds give a reason to keep watching (a hook: the loudest, funniest or most surprising moment, or a clear question).
 - Setup, build and payoff are in a clear order; the payoff is not missing, cut off or spoiled early.
 - A viewer who never saw the stream can follow what happens and why it matters.
-- No dead stretch: a long part where nothing changes in the pictures and nobody speaks.
+- No dead stretch: a long part where nothing changes in the pictures and nobody speaks, or a gap or near-black frame before the key moment (fixable: cut it or start the beat later).
 - The short ends on the payoff or the reaction to it, not in the middle of a sentence or a build-up.`,
-  captions: `You are the CAPTIONS critic. Rubric:
-- The words burned into the pictures match the transcript (spelling, wrong words, missing words).
-- Captions are on screen while someone speaks, and not when nobody does.
-- Captions do not cover the facecam, the key action or other text; they are readable (size, contrast) and lines are short.
-- Voices of other people are told apart from the streamer when the transcript marks speakers.
-- No stray text, leftover placeholder text or text cut off at the screen edge.`,
+  captions: `You are the CAPTIONS critic. The captions are generated from the transcript and drawn by the renderer; the editor cannot change their wording, spelling, timing, size, colour or position. You get the list of captions that are drawn (their text and output seconds). That list is exact: a caption in it IS on screen during its interval, so never report it as missing, never ask for its text to change and never ask for a phrase to be "burned in". Rubric (these are the only fixable caption faults):
+- A banner, flash or effect covers a caption, or a caption covers the key action, at a time the pictures show it.
+- A cut starts or ends in the middle of a sentence, so the first or last caption is a fragment (fixable: move the edge of the beat).
+- The words listed are said over a picture that does not fit them, such as a black frame (fixable: choose another range).
+Anything else about captions (wording, timing, style, readability, placement over the facecam, speaker colours) goes under "unfixable". For every fault give in "seen" the picture number and the output second you looked at; a fault without it is discarded.`,
   technical: `You are the TECHNICAL critic. Rubric:
-- Framing: the main action and the facecam are visible; nothing is stretched, cropped badly or black-barred by mistake.
-- Sampled frames are sharp enough; no frame is black, blank or broken (a frame at a measured fault time is attached).
-- Pace and length from the numbers: duration fits a short (about 15-60 s), the speech share and the longest gap without speech do not suggest dead air.
+- Sampled frames are sharp enough; no frame is black, blank or broken (a frame at a measured fault time is attached). A black or blank frame at the edge of a beat is fixable (move the cut); sharpness of the source is not.
+- Pace and length from the numbers: duration fits a short (about 15-60 s), the speech share and the longest gap without speech do not suggest dead air (fixable: trim, reorder, add a treatment).
 - Treat the measured faults as true. Explain what edit could remove them.
-- Loudness and true peak are measured over the whole file: judge them from the numbers only.`,
+- Framing, crop, facecam, overlays that are part of the source and the colour of the source are not editable: report them under "unfixable".
+- Loudness and true peak are measured over the whole file: judge them from the numbers only, and they are not fixable here.`,
 };
 
 const CRITIC_FORMAT = `Answer with one JSON object only, no other text:
-{"verdict": "ok" | "faults" | "unknown", "faults": [{"time": <output second or null>, "detail": "<what is wrong and what to change, one sentence>"}]}
-"ok" needs "faults": []. "faults" needs 1 to ${MAX_CRITIC_FAULTS} entries, most important first.`;
+{"verdict": "ok" | "faults" | "unknown", "faults": [{"time": <output second or null>, "seen": "<picture number and output second you saw it at, or the words you read>", "detail": "<what is wrong and which lever fixes it, one sentence>"}], "unfixable": [{"time": <output second or null>, "detail": "<a problem no lever can fix, one sentence>"}]}
+"ok" needs "faults": []. "faults" needs 1 to ${MAX_CRITIC_FAULTS} entries, most important first. "unfixable" is optional, at most ${MAX_CRITIC_UNFIXABLE} entries.`;
 
 const JUDGE_INTRO = `You are the judge of a review of a finished vertical short. Three critics (story, captions, technical) gave their findings and measured quality checks are attached. Decide:
 - Merge duplicates. Drop findings that are vague, petty, or not supported by the evidence given.
+- Drop every finding that asks for something the editor cannot change (see below), even when a critic put it among its faults.
+- The list of drawn captions is exact. Drop a finding that a caption is missing or wrong when the list shows it.
 - Keep every measured fault that an edit of the cut can fix (flash, black, frozen, soundOverVoice) with critic "qa".
 - Loudness and true-peak faults are not fixable by an edit; do not fail the short for them alone.
 - "pass" is true only when no fault remains. If "pass" is false, give the faults that the editor must fix, most important first.
-- A critic that answered "unknown" gave no finding; do not invent one for it.`;
+- A critic that answered "unknown" gave no finding; do not invent one for it.
+
+${EDITOR_LEVERS}`;
 
 const JUDGE_FORMAT = `Answer with one JSON object only, no other text:
 {"pass": true | false, "faults": [{"critic": "story" | "captions" | "technical" | "qa", "time": <output second or null>, "detail": "<what to change, one sentence>"}]}
@@ -215,12 +245,98 @@ export function formatMetrics(duration: number, words: SpokenWord[], qa: ClipQa 
 const faultText = (check: string, time: number | null, detail: string) =>
   `${check}${time === null ? "" : ` at ${seconds(time)} s`}: ${detail}`;
 
+/** One caption as the renderer draws it: output seconds and the text on screen. */
+export interface CaptionLine {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/**
+ * The captions of the finished file, from the same cue builder and time map the render uses (a caption of a source
+ * moment that plays twice, e.g. in a teaser copy, is listed twice). Null when captions are switched off.
+ */
+export function captionLines(
+  clip: Pick<Clip, "start" | "end" | "timeline"> & { settings: Pick<Clip["settings"], "subtitles" | "captionStyle"> },
+  words: Word[],
+  map: TimeMap,
+): CaptionLine[] | null {
+  const { subtitles, captionStyle } = clip.settings;
+  if (!subtitles || !captionStyle) return null;
+  const timed = { start: clip.start, end: clip.end, timeline: clip.timeline };
+  const main = buildMainTimeMap(timed);
+  const cues = hasRetiming(timed)
+    ? buildCues(mapWords(words, main), 0, main.duration, captionStyle)
+    : buildCues(words, clip.start, clip.end, captionStyle);
+  const upper = getCaptionStyle(captionStyle).uppercase;
+  const lines: CaptionLine[] = [];
+  for (const cue of cues) {
+    const source = main.toSource(cue.start);
+    if (source === null) continue;
+    const joined = cue.words.map((word) => word.text.trim()).join(" ");
+    const text = upper ? joined.toUpperCase() : joined;
+    for (const start of map.toOutput(source)) {
+      lines.push({ start, end: Math.min(start + (cue.end - cue.start), map.duration), text });
+    }
+  }
+  return lines.toSorted((a, b) => a.start - b.start);
+}
+
+/** The caption list as the captions critic and the judge read it. */
+export function formatCaptionLines(lines: CaptionLine[] | null): string {
+  if (lines === null)
+    return "Captions are switched off for this short: nothing is drawn, so report nothing about captions.";
+  if (!lines.length) return "(no caption is drawn)";
+  return lines.map((line) => `[${seconds(line.start)}-${seconds(line.end)} s] ${line.text}`).join("\n");
+}
+
+/** Seconds either side of a caption in which a critic's time still counts as "while it is up" (frame sampling). */
+const CAPTION_TOLERANCE = 0.25;
+/** A quoted phrase is looked for in captions this close (seconds) to the time of the claim. */
+const QUOTE_WINDOW = 1.5;
+/** The claim says something is absent or asks for it to be added: wording of "missing caption" claims. */
+const MISSING_CLAIM =
+  /\b(?:missing|absent|omitted|no captions?|not (?:\w+ ){0,2}(?:shown|visible|displayed|burn\w*|drawn|rendered|appear\w*|present|on screen)|never (?:\w+ )?(?:shown|appears?|visible)|(?:does|did|do)(?:n't| not) (?:\w+ )?(?:appear|show|display)|isn't (?:shown|visible|there)|burn(?:ed|t)?(?: in)?|add(?:ed)? (?:a )?captions?)/i;
+
+const normalise = (text: string) =>
+  text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const quotedPhrases = (text: string) =>
+  [...text.matchAll(/["“]([^"“”]{2,})["”]/g)].map((match) => normalise(match[1]!)).filter(Boolean);
+
+/**
+ * A caption claim the caption list contradicts: "missing" at a time a caption covers, or a quoted phrase that a
+ * caption near that time holds. Also any caption claim when captions are off (nothing is drawn, nothing to judge).
+ */
+export function contradictsCaptions(fault: ReviewFault, lines: CaptionLine[] | null): boolean {
+  if (fault.critic !== "captions") return false;
+  if (lines === null) return true;
+  if (!MISSING_CLAIM.test(fault.detail)) return false;
+  const time = fault.time;
+  if (
+    time !== null &&
+    lines.some((line) => time >= line.start - CAPTION_TOLERANCE && time <= line.end + CAPTION_TOLERANCE)
+  )
+    return true;
+  const near =
+    time === null
+      ? lines
+      : lines.filter((line) => line.end >= time - QUOTE_WINDOW && line.start <= time + QUOTE_WINDOW);
+  return quotedPhrases(fault.detail).some((phrase) => near.some((line) => normalise(line.text).includes(phrase)));
+}
+
 export interface ReviewArtefacts {
   duration: number;
   sheets: ContactSheet[];
   faultFrames: { path: string; time: number }[];
   /** The words as spoken in output order. */
   transcript: string;
+  /** The captions as drawn (`captionLines`); null when captions are off. */
+  captions: CaptionLine[] | null;
   metrics: string;
   /** Removes the files the artefacts live in. */
   cleanup: () => Promise<void>;
@@ -242,7 +358,7 @@ function parseFaults(
   raw: unknown,
   max: number,
   duration: number,
-): { critic: unknown; time: number | null; detail: string }[] {
+): { critic: unknown; time: number | null; detail: string; seen: string }[] {
   if (!Array.isArray(raw)) throw new ReviewFormatError('"faults" is not an array');
   if (raw.length > max) throw new ReviewFormatError(`more than ${max} faults`);
   return raw.map((entry) => {
@@ -256,30 +372,54 @@ function parseFaults(
       critic: entry.critic,
       time: time === null ? null : Math.min(Math.max(time, 0), duration),
       detail: detail.slice(0, MAX_DETAIL),
+      seen: typeof entry.seen === "string" ? entry.seen.trim() : "",
     };
   });
 }
 
-export type CriticAnswer = { verdict: "ok" | "unknown"; faults: [] } | { verdict: "faults"; faults: ReviewFault[] };
+/**
+ * Problems a critic found that no lever of the editor can fix. Informational, so a malformed entry is skipped rather
+ * than failing the answer.
+ */
+function parseUnfixable(raw: unknown, critic: Critic, duration: number): ReviewFault[] {
+  if (!Array.isArray(raw)) return [];
+  const found: ReviewFault[] = [];
+  for (const entry of raw) {
+    if (!isObject(entry) || typeof entry.detail !== "string" || !entry.detail.trim()) continue;
+    const time = typeof entry.time === "number" && Number.isFinite(entry.time) ? entry.time : null;
+    found.push({
+      critic,
+      time: time === null ? null : Math.min(Math.max(time, 0), duration),
+      detail: entry.detail.trim().slice(0, MAX_DETAIL),
+    });
+  }
+  return found.slice(0, MAX_CRITIC_UNFIXABLE);
+}
 
+export type CriticAnswer =
+  | { verdict: "ok" | "unknown"; faults: []; unfixable: ReviewFault[] }
+  | { verdict: "faults"; faults: ReviewFault[]; unfixable: ReviewFault[] };
+
+/**
+ * Parses a critic's answer. A captions fault that cites no picture or time ("seen") is discarded; when that leaves
+ * no fault the verdict becomes "ok".
+ */
 export function parseCriticAnswer(raw: unknown, critic: Critic, duration: number): CriticAnswer {
   if (!isObject(raw)) throw new ReviewFormatError("the answer is not an object");
   const verdict = raw.verdict;
   if (verdict !== "ok" && verdict !== "faults" && verdict !== "unknown") throw new ReviewFormatError("bad verdict");
   const faults = parseFaults(raw.faults ?? [], MAX_CRITIC_FAULTS, duration);
+  const unfixable = parseUnfixable(raw.unfixable, critic, duration);
   if (verdict === "faults") {
     if (!faults.length) throw new ReviewFormatError('verdict "faults" without faults');
-    return {
-      verdict,
-      faults: faults.map((fault) => ({
-        critic,
-        time: fault.time,
-        detail: fault.detail,
-      })),
-    };
+    const kept = faults
+      .filter((fault) => critic !== "captions" || fault.seen)
+      .map((fault) => ({ critic, time: fault.time, detail: fault.detail }));
+    if (!kept.length) return { verdict: "ok", faults: [], unfixable };
+    return { verdict, faults: kept, unfixable };
   }
   if (faults.length) throw new ReviewFormatError(`verdict "${verdict}" with faults`);
-  return { verdict, faults: [] };
+  return { verdict, faults: [], unfixable };
 }
 
 export interface JudgeAnswer {
@@ -369,7 +509,7 @@ function mediaParts(
   art.sheets.forEach((sheet, i) => {
     parts.push({ type: "image", path: sheet.path });
     notes.push(
-      `Picture ${parts.length}: grid ${i + 1} of ${art.sheets.length} (${sheet.columns} columns x ${sheet.rows} rows, left to right, top to bottom) at output seconds ${sheet.times.map(seconds).join(", ")}.`,
+      `Picture ${parts.length}: grid ${i + 1} of ${art.sheets.length} (${sheet.columns} columns x ${sheet.rows} rows, left to right, top to bottom) at output seconds ${sheet.times.map(seconds).join(", ")}. The output second of each tile is written in its top-left corner.`,
     );
   });
   if (withFaultFrames) {
@@ -388,6 +528,8 @@ function criticMessages(critic: Critic, art: ReviewArtefacts, images: boolean, r
     media.text,
   ];
   if (critic !== "technical") sections.push(`Words as spoken (output order):\n${art.transcript}`);
+  if (critic === "captions")
+    sections.push(`Captions drawn (exact; output seconds):\n${formatCaptionLines(art.captions)}`);
   if (critic !== "captions") sections.push(`Measured numbers:\n${art.metrics}`);
   sections.push("Give your verdict now.");
   const text = sections.join("\n\n");
@@ -416,6 +558,7 @@ function judgeMessages(
   const text = [
     `Duration of the short: ${art.duration.toFixed(1)} s.`,
     `Findings of the critics:\n${findings.join("\n")}`,
+    `Captions drawn (exact; output seconds):\n${formatCaptionLines(art.captions)}`,
     `Measured numbers and quality checks:\n${art.metrics}`,
     "Give your decision now.",
   ].join("\n\n");
@@ -471,17 +614,25 @@ export async function runReview(
   let project = await deps.getProject(projectId);
   let clip = findClip(project, clipId);
 
-  // A clip without a plan gets one first, so the critics judge the planned cut.
+  // A clip with an empty timeline gets a plan first, so the critics judge the planned cut. A clip whose timeline was
+  // edited by hand (items or a teaser, no beats) is reviewed as it is: planning replaces every item, so neither the
+  // first plan nor a fix round may run. That review is one round and says so.
+  const { beats, items, teaser } = clip.timeline;
+  const handEdited = !beats?.length && (items.length > 0 || teaser !== null);
+  const planning = deps.planning && !handEdited;
   let rendered = clip.render.status === "done" && Boolean(clip.render.file) && Boolean(clip.render.renderedAt);
-  if (deps.planning && !clip.timeline.beats?.length) {
+  if (planning && !beats?.length) {
     const planned = await deps.planClip(projectId, clipId, { signal });
     modelCalls += planned.modelCalls;
     project = planned.project;
     rendered = false;
   }
+  const handEditedNote: ReviewFault[] =
+    deps.planning && handEdited ? [{ critic: "qa", time: null, detail: HAND_EDITED }] : [];
 
   let rounds = 0;
   let faults: ReviewFault[] = [];
+  let unfixable: ReviewFault[] = [];
   let pass = false;
   let previousCount = Infinity;
   for (;;) {
@@ -496,7 +647,7 @@ export async function runReview(
 
     const qa = await deps.qa(project, clip, signal);
     const art = await deps.artefacts(project, clip, qa, signal);
-    let verdict: { pass: boolean; faults: ReviewFault[] };
+    let verdict: RoundVerdict;
     try {
       verdict = await judgeRound(deps, art, qa, count, signal);
     } finally {
@@ -504,12 +655,14 @@ export async function runReview(
     }
     pass = verdict.pass;
     faults = verdict.faults;
+    unfixable = [...handEditedNote, ...verdict.unfixable];
 
+    // Only fixable faults go back to the planner; "unfixable" notes are stored and shown, and never block a pass.
     const actionable = faults.filter((fault) => !fault.detail.startsWith(UNUSABLE));
     const falling = faults.length < previousCount;
     previousCount = faults.length;
     // Stop on a pass, at the round limit, when the cut cannot change, or when the last round fixed nothing.
-    if (pass || rounds >= MAX_REVIEW_ROUNDS || !deps.planning || !actionable.length || !falling) break;
+    if (pass || rounds >= MAX_REVIEW_ROUNDS || !planning || !actionable.length || !falling) break;
 
     const planned = await deps.planClip(projectId, clipId, {
       faults: actionable,
@@ -526,9 +679,33 @@ export async function runReview(
     rounds,
     modelCalls,
     faults: pass ? [] : faults,
+    ...(unfixable.length ? { unfixable } : {}),
     reviewedAt: new Date().toISOString(),
     renderedAt: reviewedClip.render.renderedAt!,
   });
+}
+
+interface RoundVerdict {
+  pass: boolean;
+  faults: ReviewFault[];
+  /** Problems the critics found that no lever can fix; not part of the pass decision. */
+  unfixable: ReviewFault[];
+}
+
+/** Drops the faults of a critic's answer that the caption list contradicts; "ok" when none is left. */
+function dropContradicted(answer: CriticAnswer, lines: CaptionLine[] | null): CriticAnswer {
+  if (answer.verdict !== "faults") return answer;
+  const kept = answer.faults.filter((fault) => !contradictsCaptions(fault, lines));
+  if (kept.length === answer.faults.length) return answer;
+  console.warn(
+    `Review: dropped ${answer.faults.length - kept.length} caption claim(s) the drawn captions contradict: ${answer.faults
+      .filter((fault) => !kept.includes(fault))
+      .map((fault) => fault.detail)
+      .join(" | ")}`,
+  );
+  return kept.length
+    ? { verdict: "faults", faults: kept, unfixable: answer.unfixable }
+    : { verdict: "ok", faults: [], unfixable: answer.unfixable };
 }
 
 /** Three critics in parallel, then the judge, and the measured faults on top. */
@@ -538,18 +715,18 @@ async function judgeRound(
   qa: ClipQa | null,
   count: () => void,
   signal?: AbortSignal,
-): Promise<{ pass: boolean; faults: ReviewFault[] }> {
+): Promise<RoundVerdict> {
   const results = await Promise.all(
-    CRITICS.map(async (critic) => ({
-      critic,
-      answer: await askParsed(
+    CRITICS.map(async (critic) => {
+      const answer = await askParsed(
         deps,
         criticMessages(critic, art, deps.images, deps.rules),
         (raw) => parseCriticAnswer(raw, critic, art.duration),
         count,
         signal,
-      ),
-    })),
+      );
+      return { critic, answer: answer ? dropContradicted(answer, art.captions) : null };
+    }),
   );
   const blockers: ReviewFault[] = results
     .filter((result) => !result.answer)
@@ -559,6 +736,15 @@ async function judgeRound(
       detail: `${UNUSABLE}the ${result.critic} critic did not return a usable verdict, so this part was not reviewed.`,
     }));
   const criticFaults = results.flatMap((result) => result.answer?.faults ?? []);
+  const unfixable = results
+    .flatMap((result) => result.answer?.unfixable ?? [])
+    .filter(
+      (note, i, all) =>
+        all.findIndex(
+          (other) => other.critic === note.critic && other.time === note.time && other.detail === note.detail,
+        ) === i,
+    )
+    .slice(0, MAX_UNFIXABLE);
   const measured = fixableQaFaults(qa);
 
   const judged = await askParsed(
@@ -569,12 +755,13 @@ async function judgeRound(
     signal,
   );
   // Without a judge the critics' findings stand as they are.
-  const base = judged ? judged.faults : criticFaults;
+  const base = judged ? judged.faults.filter((fault) => !contradictsCaptions(fault, art.captions)) : criticFaults;
   const faults = [...base];
   for (const fault of measured) if (!faults.some((other) => sameFault(other, fault))) faults.push(fault);
   return {
     pass: faults.length === 0 && blockers.length === 0,
     faults: [...faults, ...blockers],
+    unfixable,
   };
 }
 
@@ -654,7 +841,8 @@ function defaultDeps(advanced: boolean, projectId: string, clipId: string): Revi
       const paths = projectPaths(project.id);
       const path = join(paths.clipsDir, clip.render.file!);
       const map = buildTimeMap(clip, await bookendDurations(clip));
-      const words = spokenWords(await readWords(paths.transcript), map.segments);
+      const allWords = await readWords(paths.transcript);
+      const words = spokenWords(allWords, map.segments);
       const outDir = await mkdtemp(join(tmpdir(), "gclip-review-"));
       const cleanup = () => rm(outDir, { recursive: true, force: true });
       try {
@@ -677,6 +865,7 @@ function defaultDeps(advanced: boolean, projectId: string, clipId: string): Revi
           sheets: sheets.sheets,
           faultFrames: sheets.faultFrames,
           transcript: formatSpoken(words),
+          captions: captionLines(clip, allWords, map),
           metrics: formatMetrics(map.duration, words, qa),
           cleanup,
         };

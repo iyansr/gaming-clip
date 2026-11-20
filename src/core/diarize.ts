@@ -36,14 +36,27 @@ const MAX_CHUNK_SECONDS = 2400;
  * speakers of its test recording into eight; 0.8 and 0.9 find exactly four.
  */
 const CLUSTER_THRESHOLD = 0.8;
-/** Speakers of two chunks are the same person when their embeddings' cosine similarity is at least this. */
-const LINK_SIMILARITY = 0.5;
+/**
+ * Two voices are one person when the cosine similarity of their speaker embeddings is at least this. Used to
+ * link voices across chunks and to merge a voice the clustering split in two. Measured on three 10-minute
+ * excerpts of gameplay streams: at the clustering threshold alone, 41 to 63 voices came out of what is mostly one
+ * streamer; merging at 0.5 leaves 22 to 33, and the words still called "other" are the ones with a quiet facecam
+ * mouth (see `resolveSpeakers`). 0.6 leaves more splits (the streamer's lines stay "other"), 0.4 starts
+ * merging a real second voice into the streamer in one excerpt.
+ */
+const VOICE_MERGE_SIMILARITY = 0.5;
 /** Turns of one voice closer together than this are merged (also across a chunk cut). */
 const MERGE_GAP_SECONDS = 0.5;
 /** A word that falls in no turn still takes the voice of a turn this close to it. */
 const NEAR_SECONDS = 0.3;
-/** A local voice that talks less than this in the whole recording is not labelled "other"; see `resolveSpeakers`. */
+/** Without mouth evidence, a local voice that talks less than this in the whole recording is not labelled "other". */
 const MIN_LOCAL_SPEAKER_SECONDS = 3;
+/**
+ * Without mouth evidence, a local run that still has more voices than this (after merging alike ones) is not
+ * believed: on 10-minute gameplay excerpts it gave 13 to 33 voices for what is one streamer plus game audio,
+ * while sherpa's own 4-speaker test recording gives 4. Then only the streamer guess is labelled.
+ */
+const MAX_TRUSTED_LOCAL_VOICES = 6;
 
 /** Where the 16 kHz mono s16 samples start in the file, and how many there are. */
 async function wavSamples(path: string): Promise<{ offset: number; count: number }> {
@@ -93,6 +106,54 @@ function cosine(a: Float32Array, b: Float32Array): number {
   return na > 0 && nb > 0 ? dot / Math.sqrt(na * nb) : 0;
 }
 
+/** The speaker embedding of one voice: the mean over its speech, weighted by seconds. */
+export interface Voice {
+  embedding: Float32Array;
+  weight: number;
+}
+
+/** Folds `embedding` (of `weight` seconds) into `voice` in place. */
+function blend(voice: Voice, embedding: Float32Array, weight: number): void {
+  const total = voice.weight + weight;
+  for (let i = 0; i < voice.embedding.length; i++) {
+    voice.embedding[i] = (voice.embedding[i]! * voice.weight + embedding[i]! * weight) / total;
+  }
+  voice.weight = total;
+}
+
+/**
+ * Merges voices whose embeddings are alike (cosine similarity >= `minSimilarity`), most alike pair first, each
+ * merged voice being the weighted mean of its parts. Voices without an embedding (too little speech to measure)
+ * stay as they are. Returns the turns under the surviving ids.
+ */
+export function mergeVoices(turns: Turn[], voices: Map<number, Voice>, minSimilarity: number): Turn[] {
+  const groups = new Map<number, { members: number[]; voice: Voice }>();
+  for (const [id, voice] of voices) {
+    groups.set(id, { members: [id], voice: { embedding: Float32Array.from(voice.embedding), weight: voice.weight } });
+  }
+  for (;;) {
+    let best: { a: number; b: number; similarity: number } | undefined;
+    const ids = [...groups.keys()];
+    for (let i = 0; i < ids.length; i++) {
+      for (let j = i + 1; j < ids.length; j++) {
+        const similarity = cosine(groups.get(ids[i]!)!.voice.embedding, groups.get(ids[j]!)!.voice.embedding);
+        if (similarity >= minSimilarity && (!best || similarity > best.similarity)) {
+          best = { a: ids[i]!, b: ids[j]!, similarity };
+        }
+      }
+    }
+    if (!best) break;
+    const kept = groups.get(best.a)!;
+    const absorbed = groups.get(best.b)!;
+    blend(kept.voice, absorbed.voice.embedding, absorbed.voice.weight);
+    kept.members.push(...absorbed.members);
+    groups.delete(best.b);
+  }
+  const survivor = new Map<number, number>();
+  for (const [id, group] of groups) for (const member of group.members) survivor.set(member, id);
+  return mergeTurns(turns.map((turn) => ({ ...turn, speaker: survivor.get(turn.speaker) ?? turn.speaker })));
+}
+
 /** Sorts turns, joins consecutive turns of one voice that nearly touch, and renumbers nothing. */
 export function mergeTurns(turns: Turn[], gap = MERGE_GAP_SECONDS): Turn[] {
   const merged: Turn[] = [];
@@ -135,35 +196,52 @@ export async function diarizeLocal(
 
   const worker = new Worker(new URL("./diarize-worker.ts", import.meta.url));
   let rejectPending: ((reason: unknown) => void) | undefined;
+  /** Terminating a worker inside a native sherpa call crashes Bun, so a busy worker is stopped when its job ends. */
+  let busy = false;
+  let released = false;
+  const release = () => {
+    released = true;
+    if (!busy) worker.terminate();
+  };
   const onAbort = () => {
-    worker.terminate();
+    release();
     rejectPending?.(signal?.reason);
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   const diarizeChunk = (samples: Float32Array): Promise<Extract<DiarizeResult, { ok: true }>> => {
+    // An abort between chunks terminated the worker already; posting to it would never settle.
+    signal?.throwIfAborted();
     const { promise, resolve, reject } = Promise.withResolvers<Extract<DiarizeResult, { ok: true }>>();
     rejectPending = reject;
+    busy = true;
     worker.onmessage = (event: MessageEvent<DiarizeResult>) => {
+      busy = false;
+      if (released) worker.terminate();
       if (event.data.ok) resolve(event.data);
       else reject(new Error(`Speaker diarization failed: ${event.data.error}`));
     };
-    worker.onerror = (event) => reject(new Error(`Speaker diarization crashed: ${event.message}`));
+    worker.onerror = (event) => {
+      busy = false;
+      reject(new Error(`Speaker diarization crashed: ${event.message}`));
+    };
     const job: DiarizeJob = {
       segmentationModel: segmentation.path,
       embeddingModel: embedding.path,
       threads,
       threshold: options.threshold ?? CLUSTER_THRESHOLD,
       samples,
-      embed: chunks > 1,
+      embed: true,
     };
     worker.postMessage(job, [samples.buffer]);
     return promise;
   };
 
   try {
+    // An abort that came in before the listener was registered fires no event.
+    signal?.throwIfAborted();
     const turns: Turn[] = [];
-    /** Voices met so far: the embedding of the first chunk they appeared in, and their global id. */
-    const known: { id: number; embedding: Float32Array }[] = [];
+    /** Voices met so far, by global id: their embedding (weighted by seconds of speech) and the weight. */
+    const voices = new Map<number, Voice>();
     let nextId = 0;
     for (let chunk = 0; chunk < chunks; chunk++) {
       report?.(chunk / chunks, chunks > 1 ? `Finding speakers (${chunk + 1}/${chunks})` : "Finding speakers");
@@ -172,22 +250,27 @@ export async function diarizeLocal(
       const result = await diarizeChunk(samples);
       signal?.throwIfAborted();
 
+      // Voices of this chunk are matched to those of the earlier chunks only; same-chunk voices are the
+      // diarizer's own decision, merged afterwards by `mergeVoices`.
+      const earlier = [...voices];
       const mapping = new Map<number, number>();
       for (const local of new Set(result.segments.map((segment) => segment.speaker))) {
         const embedded = result.embeddings[local];
+        const weight = result.segments
+          .filter((segment) => segment.speaker === local)
+          .reduce((sum, segment) => sum + segment.end - segment.start, 0);
         const match = embedded
-          ? known
-              .map((voice) => ({ voice, similarity: cosine(voice.embedding, embedded) }))
-              .filter((candidate) => candidate.similarity >= LINK_SIMILARITY)
+          ? earlier
+              .map(([id, voice]) => ({ id, similarity: cosine(voice.embedding, embedded) }))
+              .filter((candidate) => candidate.similarity >= VOICE_MERGE_SIMILARITY)
               .toSorted((a, b) => b.similarity - a.similarity)[0]
           : undefined;
-        if (match) {
-          mapping.set(local, match.voice.id);
-          continue;
-        }
-        mapping.set(local, nextId);
-        if (embedded) known.push({ id: nextId, embedding: embedded });
-        nextId++;
+        const id = match?.id ?? nextId++;
+        mapping.set(local, id);
+        const known = voices.get(id);
+        if (!embedded) continue;
+        if (known) blend(known, embedded, weight);
+        else voices.set(id, { embedding: Float32Array.from(embedded), weight });
       }
       const offset = from / SAMPLE_RATE;
       for (const segment of result.segments) {
@@ -199,10 +282,10 @@ export async function diarizeLocal(
       }
     }
     report?.(1);
-    return renumber(mergeTurns(turns));
+    return renumber(mergeVoices(mergeTurns(turns), voices, VOICE_MERGE_SIMILARITY));
   } finally {
     signal?.removeEventListener("abort", onAbort);
-    worker.terminate();
+    release();
   }
 }
 
@@ -301,10 +384,11 @@ export interface ResolveInput {
 /**
  * Labels words "streamer" or "other" and sets `transcript.speakers`. The streamer is every voice that coincides
  * with mouth movement in the facecam (the local diarizer often splits one person into several voices); without a
- * facecam, a readable face or a clear signal it is the voice that talks most. Words outside every turn stay
- * unlabelled, and so do words of a local voice that spoke under `MIN_LOCAL_SPEAKER_SECONDS` in total: such a
- * voice is more often a split-off piece of the streamer or a game sound than another person. Returns a new
- * transcript.
+ * facecam, a readable face or a clear signal it is the voice that talks most. Better silent than wrong, so a
+ * word stays unlabelled when it lies outside every turn, or when the voice is a local one nobody can vouch for:
+ * with mouth evidence only voices judged against a still mouth are "other"; without it, voices are "other" only
+ * if the run found at most `MAX_TRUSTED_LOCAL_VOICES` of them and the voice spoke `MIN_LOCAL_SPEAKER_SECONDS`.
+ * ElevenLabs voices are trusted. Returns a new transcript.
  */
 export async function resolveSpeakers(
   input: ResolveInput,
@@ -321,6 +405,8 @@ export async function resolveSpeakers(
 
   let streamers = new Set([streamerByTalkTime(turns)!]);
   let streamerBy: "mouth" | "talk-time" = "talk-time";
+  /** Voices of a local run that may be called "other"; null means every voice that is not a streamer. */
+  let others: Set<number> | null = null;
   if (talk.size > 1 && input.webcam) {
     report?.(0.1, "Watching the facecam");
     try {
@@ -329,6 +415,9 @@ export async function resolveSpeakers(
       if (verdict.streamers.length > 0) {
         streamers = new Set(verdict.streamers);
         streamerBy = "mouth";
+        // A local voice is "other" only when its speech coincided with a still mouth: the diarizer splits one
+        // streamer into many voices, and a voice nobody could judge is more likely one of those pieces.
+        others = new Set(verdict.judged.filter((speaker) => !streamers.has(speaker)));
       } else {
         warnings.push(
           samples.length === 0
@@ -345,6 +434,13 @@ export async function resolveSpeakers(
     warnings.push("No facecam, so the voice that talks most is taken as the streamer");
   }
 
+  // Without mouth evidence, "other" rests on the diarizer alone, which over-splits gameplay audio into dozens of voices.
+  const trustTalkTime = talk.size <= MAX_TRUSTED_LOCAL_VOICES;
+  if (engine === "local" && !others && !trustTalkTime) {
+    warnings.push(
+      `${talk.size} voices were found, too many to tell apart, so only the voice that talks most is labelled (as the streamer)`,
+    );
+  }
   const allWords = transcript.segments.flatMap((segment) => segment.words);
   const speakers = assignSpeakers(allWords, turns);
   const label = new Map<Word, Speaker>();
@@ -352,7 +448,10 @@ export async function resolveSpeakers(
     const speaker = speakers[index];
     if (speaker === undefined) return;
     if (streamers.has(speaker)) label.set(word, "streamer");
-    else if (engine === "elevenlabs" || talk.get(speaker)! >= MIN_LOCAL_SPEAKER_SECONDS) label.set(word, "other");
+    else if (engine === "elevenlabs") label.set(word, "other");
+    else if (others ? others.has(speaker) : trustTalkTime && talk.get(speaker)! >= MIN_LOCAL_SPEAKER_SECONDS) {
+      label.set(word, "other");
+    }
   });
   const labelled: Transcript = {
     ...transcript,

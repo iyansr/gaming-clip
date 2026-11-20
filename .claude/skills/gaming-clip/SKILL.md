@@ -319,7 +319,9 @@ bun run clip review <id> <clipId> --json     # clip.review after the loop
 The loop plans when needed, renders, runs the quality checks, then asks three critics (story,
 captions, technical) and a judge, giving faults back to the planner. It stops on a pass, after 3
 rounds, or when the faults stop falling; each round costs up to 4 model calls. `clip show` adds a
-REVIEW column and a block with rounds, model calls and faults; a clip that never passes stays
+REVIEW column and a block with rounds, model calls and faults; faults are re-cut fixes, while
+anything no edit lever can change (caption wording/style, framing, source quality, the mix) is printed
+as "notes (not fixable by the edit)" and never blocks a pass. A clip that never passes stays
 "needs-review" and is never discarded. `POST /api/projects/<id>/clips/<clipId>/review` queues the same
 loop in the server and answers 202; cancel with `POST /api/projects/<id>/review/cancel`.
 

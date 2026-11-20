@@ -3,7 +3,7 @@ import { useId, useState } from "react";
 
 import type { Clip, PostPlatform, Project } from "../../shared/types";
 import { api, PLATFORM_LABELS, POST_PLATFORMS, type AccountsResponse } from "../lib/api";
-import { useAccounts } from "../lib/hooks";
+import { clipJobBusy, useAccounts } from "../lib/hooks";
 import { useToast } from "../lib/toast";
 import { useSettings } from "./SettingsDialog";
 import { Button } from "./ui";
@@ -80,19 +80,24 @@ export function ClipAdvancedActions({ project, clip, flushAll, applyProject }: P
   const reviewOn = values.advReview && aiOn;
 
   const rendering = clip.render.status === "queued" || clip.render.status === "rendering";
+  const jobBusy = clipJobBusy(clip);
   const job = clip.reviewJob;
   const reviewing = job?.status === "queued" || job?.status === "running";
+  // Notes of the verdict about the current render; they never block a pass.
+  const notes = clip.review && clip.review.renderedAt === clip.render.renderedAt ? (clip.review.unfixable ?? []) : [];
   const reviewError = job?.status === "error" ? (job.error ?? "unknown error") : null;
   const uploading = (clip.posts ?? []).some((p) => p.status === "uploading" && p.renderedAt === clip.render.renderedAt);
   const rendered = clip.render.status === "done" && Boolean(clip.render.file && clip.render.renderedAt);
 
   const reviewBlocker = rendering
     ? "Wait for the render to finish"
-    : !rendered
-      ? "Render the clip first: the review judges the finished video"
-      : reviewing
-        ? "A review of this clip is running"
-        : null;
+    : jobBusy
+      ? jobBusy
+      : !rendered
+        ? "Render the clip first: the review judges the finished video"
+        : reviewing
+          ? "A review of this clip is running"
+          : null;
 
   const plan = async () => {
     const t = clip.timeline;
@@ -149,7 +154,10 @@ export function ClipAdvancedActions({ project, clip, flushAll, applyProject }: P
 
   // Why each platform is off, grouped so one shared reason is said once (disabled buttons cannot be focused, so the
   // reason must be text on the page and not only a tooltip).
-  const blockers = POST_PLATFORMS.map((platform) => ({ platform, reason: postBlocker(clip, platform, accounts) }));
+  const blockers = POST_PLATFORMS.map((platform) => ({
+    platform,
+    reason: jobBusy ?? postBlocker(clip, platform, accounts),
+  }));
   const reasons = new Map<string, PostPlatform[]>();
   for (const { platform, reason } of blockers) {
     if (reason) reasons.set(reason, [...(reasons.get(reason) ?? []), platform]);
@@ -170,11 +178,12 @@ export function ClipAdvancedActions({ project, clip, flushAll, applyProject }: P
           <Button
             small
             onClick={() => void plan()}
-            disabled={rendering || planning}
+            disabled={rendering || jobBusy !== null || planning}
             title={
               rendering
                 ? "Wait for the render to finish"
-                : "The AI plans the clip as story beats and replaces the timeline. You can still edit the result."
+                : (jobBusy ??
+                  "The AI plans the clip as story beats and replaces the timeline. You can still edit the result.")
             }
           >
             {planning ? (
@@ -235,6 +244,19 @@ export function ClipAdvancedActions({ project, clip, flushAll, applyProject }: P
           )}
         </span>
       </div>
+      {notes.length > 0 && (
+        <div className="text-xs text-zinc-500">
+          <p>Notes (not fixable by the edit):</p>
+          <ul className="list-disc pl-4">
+            {notes.map((fault) => (
+              <li key={`${fault.critic}-${fault.time}-${fault.detail}`}>
+                {fault.critic}
+                {fault.time === null ? "" : ` @ ${fault.time.toFixed(1)} s`}: {fault.detail}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {reviewError && (
         <p role="alert" className="text-xs text-red-300">
           Review failed: {reviewError}
@@ -249,7 +271,8 @@ export function ClipAdvancedActions({ project, clip, flushAll, applyProject }: P
           )}
           {[...reasons].map(([reason, platforms]) => (
             <p key={reason}>
-              <span className="text-zinc-300">{platforms.map((p) => PLATFORM_LABELS[p]).join(", ")}:</span> {reason}.
+              <span className="text-zinc-300">{platforms.map((p) => PLATFORM_LABELS[p]).join(", ")}:</span>{" "}
+              {reason.endsWith(".") ? reason : `${reason}.`}
             </p>
           ))}
         </div>

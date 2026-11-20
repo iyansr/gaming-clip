@@ -1,21 +1,22 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { SPEAKER_MODELS } from "../src/core/config";
+import { MODELS, SPEAKER_MODELS } from "../src/core/config";
 import {
   assignSpeakers,
   diarizeAudio,
   diarizeLocal,
   mergeTurns,
+  mergeVoices,
   resolveSpeakers,
   streamerByTalkTime,
   talkTime,
 } from "../src/core/diarize";
 import { speakerModelStatuses } from "../src/core/doctor";
 import { mapElevenLabsResponse, transcribeWithElevenLabs } from "../src/core/elevenlabs";
-import { mouthWindows, streamerByMouth, type MouthSample } from "../src/core/mouth";
+import { mouthWindows, sampleMouth, streamerByMouth, type MouthSample } from "../src/core/mouth";
 import { settingsPath, updateSettings } from "../src/core/settings";
 import type { Transcript, Word } from "../src/shared/types";
 
@@ -95,6 +96,30 @@ describe("turns", () => {
     ]);
   });
 
+  test("mergeVoices joins voices with alike embeddings, weighted, and leaves the rest", () => {
+    const unit = (...v: number[]) => Float32Array.from(v);
+    const voices = new Map([
+      [0, { embedding: unit(1, 0, 0), weight: 10 }],
+      [1, { embedding: unit(0.9, 0.3, 0), weight: 2 }], // cos with 0 is about 0.95
+      [2, { embedding: unit(0, 1, 0), weight: 5 }], // orthogonal to the merged 0+1 voice
+    ]);
+    const turns = [
+      { start: 0, end: 2, speaker: 0 },
+      { start: 2.2, end: 3, speaker: 1 },
+      { start: 5, end: 6, speaker: 2 },
+      { start: 9, end: 10, speaker: 3 }, // no embedding: stays as it is
+    ];
+    expect(mergeVoices(turns, voices, 0.5)).toEqual([
+      { start: 0, end: 3, speaker: 0 },
+      { start: 5, end: 6, speaker: 2 },
+      { start: 9, end: 10, speaker: 3 },
+    ]);
+    // A threshold above every pair merges nothing.
+    expect(mergeVoices(turns, voices, 0.99)).toHaveLength(4);
+    // The inputs are not changed.
+    expect(voices.get(0)!.weight).toBe(10);
+  });
+
   test("the streamer by talk time is the voice with the most speech; a tie goes to the lowest id", () => {
     const turns = [
       { start: 0, end: 3, speaker: 2 },
@@ -159,6 +184,29 @@ describe("resolveSpeakers", () => {
     });
     expect(transcript.segments[0]!.words.map((w) => w.speaker)).toEqual(["streamer", "other", undefined, undefined]);
     expect(transcript.speakers).toEqual({ engine: "local", streamerBy: "talk-time", count: 3 });
+  });
+
+  test("a local run with many voices and no mouth evidence labels only the streamer guess", async () => {
+    const many = Array.from({ length: 8 }, (_, i) => ({ start: i * 10, end: i * 10 + (i === 0 ? 9 : 5), speaker: i }));
+    const spoken = [word("a", 1, 1.4), word("b", 12, 12.4), word("c", 32, 32.4)];
+    const { transcript, warnings } = await resolveSpeakers({
+      sourcePath: "/nonexistent.mp4",
+      webcam: null,
+      transcript: transcriptOf(spoken),
+      turns: many,
+      engine: "local",
+    });
+    expect(transcript.segments[0]!.words.map((w) => w.speaker)).toEqual(["streamer", undefined, undefined]);
+    expect(warnings.join(" ")).toMatch(/8 voices were found, too many to tell apart/);
+    // The hosted diarizer is trusted with the same turns.
+    const hosted = await resolveSpeakers({
+      sourcePath: "/nonexistent.mp4",
+      webcam: null,
+      transcript: transcriptOf(spoken),
+      turns: many,
+      engine: "elevenlabs",
+    });
+    expect(hosted.transcript.segments[0]!.words.map((w) => w.speaker)).toEqual(["streamer", "other", "other"]);
   });
 
   test("a single voice is the streamer and needs no warning", async () => {
@@ -231,6 +279,8 @@ describe("mouth signal", () => {
       turns,
     );
     expect(verdict.streamers).toEqual([0]);
+    // The calm voices were judged too: they are the ones a caller may call "other".
+    expect(verdict.judged.toSorted((a, b) => a - b)).toEqual([0, 1, 2]);
     expect(verdict.quiet).toBeCloseTo(1);
   });
 
@@ -308,7 +358,7 @@ describe("ElevenLabs", () => {
     { text: "Again", type: "word", start: 9, end: 9.4, speaker_id: "speaker_1" },
   ];
 
-  test("maps words, turns and language; audio events and spacing rows are dropped", () => {
+  test("maps words, turns and language; spacing rows are dropped and audio events are kept apart", () => {
     const { transcript, turns, warnings } = mapElevenLabsResponse(
       { language_code: "ind", words: words as never },
       "auto",
@@ -329,6 +379,39 @@ describe("ElevenLabs", () => {
       { start: 2.2, end: 3.1, speaker: 1 },
       { start: 9, end: 9.4, speaker: 0 },
     ]);
+    // The "(laughter)" row is an event, not a caption word.
+    expect(transcript.audioEvents).toEqual([{ start: 1.6, end: 2, label: "laughter" }]);
+    expect(transcript.segments.flatMap((s) => s.words).some((w) => w.text.includes("laughter"))).toBe(false);
+  });
+
+  test("audio events are normalized, clamped and sorted; no events leaves the field out", () => {
+    const row = (text: string, start: number | null, end: number | null) => ({ text, type: "audio_event", start, end });
+    const mapped = mapElevenLabsResponse(
+      {
+        language_code: "eng",
+        words: [
+          { text: "Hi", type: "word", start: 1, end: 1.4, speaker_id: "speaker_0" },
+          row("[Screams]", 8, 9),
+          row("(Footsteps)", 2, 3),
+          row("(laughing)", 4, null),
+          row("()", 5, 6),
+          row("(applause)", null, null),
+          row("(laughs)", 11.9, 15),
+        ] as never,
+      },
+      "en",
+      12,
+    );
+    expect(mapped.transcript.audioEvents).toEqual([
+      { start: 2, end: 3, label: "footsteps" },
+      { start: 4, end: 4.05, label: "laughter" },
+      { start: 8, end: 9, label: "screaming" },
+      { start: 11.9, end: 12, label: "laughter" },
+    ]);
+    expect(mapped.transcript.segments.map((s) => s.text)).toEqual(["Hi"]);
+
+    const quiet = mapElevenLabsResponse({ language_code: "eng", words: words.slice(0, 3) as never }, "en", 12);
+    expect("audioEvents" in quiet.transcript).toBe(false);
   });
 
   test("an empty response warns instead of failing", () => {
@@ -405,7 +488,7 @@ describe("ElevenLabs", () => {
           model_id: "scribe_v3",
           diarize: "true",
           timestamps_granularity: "word",
-          tag_audio_events: "false",
+          tag_audio_events: "true",
           language_code: "en",
         },
         fileSize: 64,
@@ -514,6 +597,35 @@ describe("local diarization", () => {
     },
   );
 
+  test.skipIf(!modelsInstalled)("an abort between chunks or during a chunk settles instead of hanging", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "gclip-diarize-"));
+    try {
+      const path = join(dir, "silence.wav");
+      await writeFile(path, silentWav(12));
+      const settles = (promise: Promise<unknown>) =>
+        Promise.race([failure(promise), Bun.sleep(5000).then(() => "hung")]);
+
+      // Aborted from the progress callback of chunk 2, i.e. after chunk 1's worker job settled.
+      const between = new AbortController();
+      const run = diarizeLocal(
+        path,
+        (_, message) => {
+          if (message?.includes("(2/")) between.abort(new Error("between"));
+        },
+        between.signal,
+        { chunkSeconds: 5 },
+      );
+      expect(await settles(run)).toBe("between");
+
+      // Aborted while the first chunk is being worked on.
+      const during = new AbortController();
+      setTimeout(() => during.abort(new Error("during")), 20);
+      expect(await settles(diarizeLocal(path, undefined, during.signal))).toBe("during");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("the doctor reports both model files", async () => {
     const statuses = await speakerModelStatuses();
     expect(statuses.map((s) => s.name)).toEqual([
@@ -521,5 +633,61 @@ describe("local diarization", () => {
       "nemo_en_titanet_small.onnx",
     ]);
     expect(statuses.every((s) => s.ok === modelsInstalled)).toBe(true);
+  });
+});
+
+const faceModel = await Bun.file(MODELS.face.path).exists();
+
+describe("sampleMouth failure and abort", () => {
+  const webcam = { x: 0, y: 0, w: 100, h: 100 };
+  const windows = Array.from({ length: 12 }, (_, i) => ({ start: i * 5, end: i * 5 + 3 }));
+  let dir = "";
+  let previous: string | undefined;
+
+  /** A stand-in ffmpeg that logs each start and then fails (`failFirst`) or just blocks until killed. */
+  async function fakeFfmpeg(failFirst: boolean): Promise<string> {
+    dir = await mkdtemp(join(tmpdir(), "gclip-fakeffmpeg-"));
+    const log = join(dir, "calls.log");
+    const bin = join(dir, "ffmpeg");
+    await writeFile(
+      bin,
+      `#!/bin/sh\necho x >> "${log}"\n${failFirst ? `mkdir "${dir}/failed" 2>/dev/null && { echo boom >&2; exit 1; }\n` : ""}exec sleep 30\n`,
+    );
+    await chmod(bin, 0o755);
+    previous = Bun.env.FFMPEG_BIN;
+    Bun.env.FFMPEG_BIN = bin;
+    return log;
+  }
+
+  afterEach(async () => {
+    if (previous === undefined) delete Bun.env.FFMPEG_BIN;
+    else Bun.env.FFMPEG_BIN = previous;
+    if (dir) await rm(dir, { recursive: true, force: true });
+    dir = "";
+  });
+
+  test.skipIf(!faceModel)("one failing window stops the other workers instead of decoding on", async () => {
+    const log = await fakeFfmpeg(true);
+    const started = Date.now();
+    expect(await failure(sampleMouth("/nonexistent.mp4", webcam, windows))).toContain("ffmpeg exited with code 1");
+    expect(Date.now() - started).toBeLessThan(5000);
+    await Bun.sleep(300);
+    // Three workers began one window each; nobody picked up the other nine.
+    expect((await readFile(log, "utf8")).trim().split("\n").length).toBeLessThanOrEqual(3);
+  });
+
+  test.skipIf(!faceModel)("an abort mid-run settles promptly with the abort reason", async () => {
+    const log = await fakeFfmpeg(false);
+    const controller = new AbortController();
+    // Abort once the workers are decoding (the first ffmpeg start), not on a fixed delay.
+    void (async () => {
+      while (!(await Bun.file(log).exists())) await Bun.sleep(10);
+      controller.abort(new Error("stop"));
+    })();
+    const started = Date.now();
+    expect(await failure(sampleMouth("/nonexistent.mp4", webcam, windows, controller.signal))).toBe("stop");
+    expect(Date.now() - started).toBeLessThan(5000);
+    await Bun.sleep(300);
+    expect((await readFile(log, "utf8")).trim().split("\n").length).toBeLessThanOrEqual(3);
   });
 });

@@ -26,12 +26,14 @@ import {
   type Watermark,
 } from "../shared/types";
 import { impactLabel, loadOrAnalyzeEvents } from "./analyze";
+import { audioEventsOf, type AudioEvent } from "./audiotags";
 import { projectPaths } from "./config";
+import { type SpokenPiece, audioTagLabel, speakerSegments } from "./highlights";
 import { listLibrary } from "./library";
 import { chatJson, type ChatMessage, LlmTruncatedError } from "./llm";
 import { parseTimeline, patchClip } from "./pipeline";
 import { DEFAULT_EDIT_GUIDANCE } from "./prompts";
-import { advancedOn, llmConfigured } from "./settings";
+import { advancedOn, advancedSpeakers, llmConfigured } from "./settings";
 import { ConflictError, getProject, markBusy, NotFoundError, ValidationError } from "./store";
 
 /** Most transcript characters sent to the model. */
@@ -127,6 +129,10 @@ export interface EditInput {
   focus: EditFocusPoints;
   /** Impacts and quiet stretches of the source (Advanced mode); null or absent = no such marks in the transcript. */
   events?: SourceEvents | null;
+  /** Advanced (speakers on): lines carry `streamer:` / `other:` when the words are labelled. */
+  speakers?: boolean;
+  /** Advanced (events on): non-speech sounds (laughter, screaming) are marked in the transcript; empty or absent = none. */
+  audioEvents?: AudioEvent[];
 }
 
 /** Baseline loudness: the median of the audible part of the envelope (a whole video, not just the clip). */
@@ -172,27 +178,39 @@ const QUIET_LINE_SECONDS = 1.5;
 /**
  * Transcript lines of the clip with CLIP-RELATIVE times, e.g. `[1.2 -> 2.8] oh my god (LOUD +14dB)`.
  * With source events the lines also carry `IMPACT`, and impacts and quiet stretches outside speech get lines of their
- * own. Empty when the clip has no speech (and no events to show).
+ * own. With speakers a line starts with `streamer:` / `other:` (a segment of two voices is two lines); with audio
+ * events a line notes the sounds heard in it and sounds outside speech get lines of their own. Empty when the clip
+ * has no speech (and no events to show).
  */
 function editTranscript(input: EditInput): string {
   const { events } = input;
+  const sounds = input.audioEvents ?? [];
   if (!input.transcript && !events) return "";
   const baseline = baselineOf(input.loudness);
   const rows: { at: number; line: string }[] = [];
   const spoken: { from: number; to: number }[] = [];
   for (const segment of input.transcript?.segments ?? []) {
     if (segment.end <= input.start || segment.start >= input.end) continue;
-    const from = Math.max(segment.start, input.start);
-    const to = Math.min(segment.end, input.end);
-    const notes = [loudLabel(input.loudness, baseline, from, to), impactLabel(events, from, to)].filter(Boolean);
-    spoken.push({ from, to });
-    rows.push({
-      at: from,
-      line: `[${(from - input.start).toFixed(1)} -> ${(to - input.start).toFixed(1)}] ${segment.text.trim()}${notes.length ? ` (${notes.join(", ")})` : ""}`,
-    });
+    const pieces: SpokenPiece[] = input.speakers ? speakerSegments(segment) : [segment];
+    for (const piece of pieces) {
+      if (piece.end <= input.start || piece.start >= input.end) continue;
+      const from = Math.max(piece.start, input.start);
+      const to = Math.min(piece.end, input.end);
+      const notes = [
+        loudLabel(input.loudness, baseline, from, to),
+        impactLabel(events, from, to),
+        audioTagLabel(sounds, from, to),
+      ].filter(Boolean);
+      const who = input.speakers && piece.speaker ? `${piece.speaker}: ` : "";
+      spoken.push({ from, to });
+      rows.push({
+        at: from,
+        line: `[${(from - input.start).toFixed(1)} -> ${(to - input.start).toFixed(1)}] ${who}${piece.text.trim()}${notes.length ? ` (${notes.join(", ")})` : ""}`,
+      });
+    }
   }
+  const spokenAt = (from: number, to: number) => spoken.some((range) => range.from < to && range.to > from);
   if (events) {
-    const spokenAt = (from: number, to: number) => spoken.some((range) => range.from < to && range.to > from);
     for (const impact of events.impacts) {
       if (impact.time < input.start || impact.time > input.end || spokenAt(impact.time, impact.time)) continue;
       const at = (impact.time - input.start).toFixed(1);
@@ -202,13 +220,19 @@ function editTranscript(input: EditInput): string {
       const from = Math.max(range.start, input.start);
       const to = Math.min(range.end, input.end);
       if (to - from < QUIET_LINE_SECONDS || spokenAt(from, to)) continue;
-      rows.push({
-        at: from,
-        line: `[${(from - input.start).toFixed(1)} -> ${(to - input.start).toFixed(1)}] (quiet)`,
-      });
+      rows.push({ at: from, line: `[${(from - input.start).toFixed(1)} -> ${(to - input.start).toFixed(1)}] (quiet)` });
     }
-    rows.sort((a, b) => a.at - b.at);
   }
+  for (const sound of sounds) {
+    const from = Math.max(sound.start, input.start);
+    const to = Math.min(sound.end, input.end);
+    if (!audioTagLabel([{ ...sound, start: from, end: to }], from, to) || spokenAt(from, to)) continue;
+    rows.push({
+      at: from,
+      line: `[${(from - input.start).toFixed(1)} -> ${(to - input.start).toFixed(1)}] (no speech, ${sound.label})`,
+    });
+  }
+  if (events || sounds.length > 0) rows.sort((a, b) => a.at - b.at);
   const text = rows.map((row) => row.line).join("\n");
   return text.length > MAX_TRANSCRIPT_CHARS ? `${text.slice(0, MAX_TRANSCRIPT_CHARS)}…` : text;
 }
@@ -300,7 +324,7 @@ export function editMessages(input: EditInput, guidance: string): ChatMessage[] 
     "Library stickers (place one by its name):",
     stickers.length ? stickers.map(describeLibrary).join("\n") : "(none)",
     "",
-    `What is said in the clip (times in seconds from the start of the clip; LOUD marks a spike over the audio baseline${input.events ? "; IMPACT marks a low-frequency thud on a sudden change of picture, quiet marks silence" : ""}):`,
+    `What is said in the clip (times in seconds from the start of the clip; LOUD marks a spike over the audio baseline${input.events ? "; IMPACT marks a low-frequency thud on a sudden change of picture, quiet marks silence" : ""}${input.speakers && input.transcript?.segments.some((segment) => segment.words.some((word) => word.speaker !== undefined)) ? '; "streamer" is the person on the facecam, "other" is any other voice' : ""}${input.audioEvents?.length ? '; a sound name in parentheses, such as "laughter" or "screaming", is a non-speech sound heard there' : ""}):`,
     transcript || "(no speech in this clip)",
   ];
   return [
@@ -770,6 +794,8 @@ export async function generateEdit(
       library,
       focus,
       events,
+      speakers: advancedSpeakers() !== "off",
+      audioEvents: transcript && advancedOn("events") ? audioEventsOf(transcript) : [],
     };
 
     let planned: ClipTimeline | null = null;

@@ -8,8 +8,12 @@ import { addLibraryItem } from "../src/core/library";
 import type { ChatPart } from "../src/core/llm";
 import { addClip, parseTimeline } from "../src/core/pipeline";
 import {
+  avoidRanges,
+  bannerRow,
   beatsFromAnswer,
   compileBeats,
+  darkRanges,
+  parseBrightness,
   PlanFormatError,
   planClip,
   planMessages,
@@ -19,7 +23,16 @@ import {
 } from "../src/core/planner";
 import { settingsPath, updateSettings } from "../src/core/settings";
 import { createProject, getProject, updateProject, ValidationError } from "../src/core/store";
-import type { Beat, BeatTreatment, LibraryItem, Word } from "../src/shared/types";
+import {
+  DEFAULT_CLIP_SETTINGS,
+  EMPTY_TIMELINE,
+  OUTPUT_SIZE,
+  type Beat,
+  type BeatTreatment,
+  type Clip,
+  type LibraryItem,
+  type Word,
+} from "../src/shared/types";
 
 const sound = (mood: LibraryItem["mood"], name = "bed"): LibraryItem => ({
   file: `${"a".repeat(32)}.wav`,
@@ -172,6 +185,21 @@ describe("compileBeats", () => {
       expect(item.start).toBeGreaterThanOrEqual(owner!.start - 1e-6);
       expect(item.end).toBeLessThanOrEqual(owner!.end + 1e-6);
     }
+  });
+
+  test("a whole-beat treatment on a beat longer than an item may be is cut to the item limit", () => {
+    const beats = [
+      beat("b1", 100, 190, "push_in"),
+      beat("b2", 190, 260, "cold_grade"),
+      beat("b3", 260, 330, "warm_grade"),
+    ];
+    const items = compileBeats(planned(beats), context);
+    expect(items.map((item) => [item.start, item.end])).toEqual([
+      [100, 160],
+      [190, 250],
+      [260, 320],
+    ]);
+    expect(() => parseTimeline({ items, teaser: null, beats })).not.toThrow();
   });
 
   test("rewind goes into the next beat in play order, and nowhere from the last beat", () => {
@@ -463,5 +491,250 @@ describe("planClip", () => {
     await planClip(projectId, clipId, { faults: [{ critic: "story", time: 2, detail: "payoff buried" }] });
     expect(requests[0]!.body).toContain("payoff buried");
     expect(requests[0]!.body).toContain("previous plan");
+  });
+});
+
+describe("beat guards", () => {
+  const answer = (beats: unknown[]) => ({ story: "x", beats });
+  // "oh my god" (clip 2.0-3.0), a clear pause, then "no way" (clip 4.0-4.6): source = clip + 100.
+  const words = [
+    word("oh", 102, 102.4),
+    word("my", 102.5, 102.8),
+    word("god.", 102.9, 103),
+    word("no", 104, 104.3),
+    word("way", 104.35, 104.6),
+  ];
+
+  test("an edge inside a word moves to the nearest gap, a start before the word and an end after it", () => {
+    const { beats } = beatsFromAnswer(answer([{ start: 2.45, end: 4.45 }]), input({ words }));
+    // 102.45 is between "oh" and "my" (a mid-sentence gap, not a boundary): the nearest boundary is before "oh".
+    expect(beats[0]!.beat.start).toBeCloseTo(101.88, 2);
+    // 104.45 is inside "way": the nearest boundary is after "way" (trailing gap).
+    expect(beats[0]!.beat.end).toBeCloseTo(104.72, 2);
+  });
+
+  test("an edge already in a gap or with no gap near stays where it is", () => {
+    const keep = beatsFromAnswer(answer([{ start: 1, end: 3.5 }]), input({ words })).beats[0]!.beat;
+    expect([keep.start, keep.end]).toEqual([101, 103.5]);
+    const far = [word("a", 100, 100.2), word("b", 100.25, 108), word("c", 108.05, 109)];
+    const edge = beatsFromAnswer(answer([{ start: 0.1, end: 5 }]), input({ words: far })).beats[0]!.beat;
+    expect(edge.start).toBe(100.1);
+    expect(edge.end).toBe(105);
+  });
+
+  test("a sentence end between close words is a place to cut, a plain word gap is not", () => {
+    const text = [word("stop.", 101, 101.5), word("now", 101.55, 102), word("please", 102.05, 102.5)];
+    const cut = beatsFromAnswer(answer([{ start: 1.52, end: 8 }]), input({ words: text })).beats[0]!.beat;
+    expect(cut.start).toBe(101.52);
+    const mid = beatsFromAnswer(answer([{ start: 2.02, end: 8 }]), input({ words: text })).beats[0]!.beat;
+    expect(mid.start).toBeLessThan(101.6);
+  });
+
+  test("a snap that would run into an earlier beat is not made", () => {
+    const { beats } = beatsFromAnswer(
+      answer([
+        { start: 4.5, end: 8 },
+        { start: 0, end: 4.45 },
+      ]),
+      input({ words }),
+    );
+    expect(beats[0]!.beat.start).toBe(104.5);
+    // 104.45 is inside "way"; the clean gap after it (104.72) lies inside the first beat, so the end stays.
+    expect(beats[1]!.beat.end).toBe(104.45);
+  });
+
+  test("an end inside a frozen or black stretch moves back to where it starts", () => {
+    const avoid = [{ start: 118, end: 126, kind: "frozen" as const }];
+    const { beats } = beatsFromAnswer(answer([{ start: 10, end: 22 }]), input({ avoid }));
+    expect(beats[0]!.beat.end).toBe(118);
+    const ok = beatsFromAnswer(answer([{ start: 10, end: 17 }]), input({ avoid })).beats[0]!.beat;
+    expect(ok.end).toBe(117);
+    // The trim keeps the beat at least as long as a beat may be: here it would not, so the end stays.
+    const short = beatsFromAnswer(answer([{ start: 18.1, end: 22 }]), input({ avoid })).beats[0]!.beat;
+    expect(short.end).toBe(122);
+  });
+
+  test("the prompt lists the stretches in clip seconds", () => {
+    const text = planMessages(input({ avoid: [{ start: 118, end: 126, kind: "black" }] }), "g")[1]!.content as string;
+    expect(text).toContain("- 18.0 -> 26.0: black");
+    expect(text).toContain("end the short on the payoff or the streamer's face");
+    expect(planMessages(input(), "g")[1]!.content as string).not.toContain("frozen or black");
+  });
+});
+
+describe("avoidRanges", () => {
+  const settings = { ...DEFAULT_CLIP_SETTINGS };
+  const clip = (over: Partial<Clip> = {}) => ({
+    start: 100,
+    end: 130,
+    settings,
+    render: { status: "done" as const, progress: 1, renderedAt: "R1" },
+    timeline: structuredClone(EMPTY_TIMELINE),
+    ...over,
+  });
+  const frozenEvents = {
+    impacts: [],
+    quiet: [],
+    frozen: [
+      { start: 95, end: 103 },
+      { start: 140, end: 150 },
+    ],
+  };
+
+  test("frozen ranges of the events, cut to the clip", () => {
+    expect(avoidRanges(clip(), frozenEvents, [], [])).toEqual([{ start: 100, end: 103, kind: "frozen" }]);
+    expect(avoidRanges(clip(), null, [], [])).toEqual([]);
+  });
+
+  test("black faults of the review are mapped from output time back through the beats", () => {
+    // Beats play 120-125 first, then 100-110: output 6.0 s is 1 s into the second beat = source 101.
+    const timeline = { ...structuredClone(EMPTY_TIMELINE), beats: [beat("b1", 120, 125), beat("b2", 100, 110)] };
+    const qa = {
+      passed: false,
+      faults: [
+        { check: "black" as const, time: 6, detail: "black picture for 0.50 s at 6.00 s" },
+        { check: "flash" as const, time: 1, detail: "flash" },
+        { check: "frozen" as const, time: 2, detail: "picture frozen for 1.20 s at 2.00 s" },
+      ],
+      loudness: null,
+      truePeak: null,
+      checkedAt: "",
+      renderedAt: "R1",
+    };
+    const faults = [{ critic: "qa" as const, time: 6, detail: "black" }];
+    expect(avoidRanges(clip({ timeline, qa }), null, faults, [])).toEqual([
+      { start: 101, end: 101.5, kind: "black" },
+      { start: 122, end: 123.2, kind: "frozen" },
+    ]);
+    // Without faults from a review, or with a QA record of another render, the measurements are not used.
+    expect(avoidRanges(clip({ timeline, qa }), null, [], [])).toEqual([]);
+    expect(avoidRanges(clip({ timeline, qa: { ...qa, renderedAt: "R0" } }), null, faults, [])).toEqual([]);
+  });
+
+  test("an intro shifts output time", () => {
+    const intro = { ...sound(undefined), kind: "video" as const, duration: 2 };
+    const qa = {
+      passed: false,
+      faults: [{ check: "black" as const, time: 5, detail: "black picture for 1.00 s at 5.00 s" }],
+      loudness: null,
+      truePeak: null,
+      checkedAt: "",
+      renderedAt: "R1",
+    };
+    const withIntro = clip({ qa, settings: { ...settings, intro: intro.file } });
+    const faults = [{ critic: "qa" as const, time: 5, detail: "black" }];
+    expect(avoidRanges(withIntro, null, faults, [intro])).toEqual([{ start: 103, end: 104, kind: "black" }]);
+  });
+});
+
+describe("banner placement", () => {
+  const H = OUTPUT_SIZE.height;
+  // The banner is 110 px tall; a caption block is at most 460 px tall around captionY.
+  const clear = (row: number, captionY: number, cam: { from: number; to: number } | null) => {
+    const banner = { from: row - 55, to: row + 55 };
+    const bands = [{ from: captionY * H - 230, to: captionY * H + 230 }, ...(cam ? [cam] : [])];
+    return bands.every((band) => banner.to <= band.from || banner.from >= band.to);
+  };
+
+  test("the row is the middle of the largest band the captions and the facecam panel leave free", () => {
+    // Captions low (0.82 -> 1574 +-230) and a facecam panel on top (0-700): the game panel between them.
+    expect(bannerRow(0.82, { from: 0, to: 700 })).toBeCloseTo((700 + 0.82 * H - 230) / 2, 1);
+    // Captions high, no panel: the larger band is below them.
+    expect(bannerRow(0.3)).toBeCloseTo((0.3 * H + 230 + H) / 2, 1);
+  });
+
+  test("it never overlaps the captions or the panel while a band is tall enough", () => {
+    for (const cam of [null, { from: 0, to: 700 }, { from: 0, to: 500 }]) {
+      for (let y = 0.05; y <= 0.95; y += 0.05) {
+        expect(clear(bannerRow(y, cam), y, cam)).toBe(true);
+      }
+    }
+  });
+
+  test("with no band tall enough it falls back to the row farther from the captions", () => {
+    expect(bannerRow(0.7, { from: 0, to: 1850 })).toBe(420);
+    expect(bannerRow(0.2, { from: 0, to: 1850 })).toBe(1500);
+  });
+
+  test("compileBeats puts the banner clear of the clip's captions and facecam panel", () => {
+    const planned = [{ beat: beat("b1", 100, 110, "banner"), music: null, banner: "OH NO" }];
+    const rowOf = (extra: { captionY?: number; camBand?: { from: number; to: number } | null }) => {
+      const item = compileBeats(planned, { impacts: [], musicFile: () => null, ...extra })[0]!;
+      return item.kind === "overlay" && item.element.kind === "text" ? item.element.y : -1;
+    };
+    const camBand = { from: 0, to: 700 };
+    expect(clear(rowOf({ captionY: 0.82, camBand }), 0.82, camBand)).toBe(true);
+    expect(clear(rowOf({ captionY: 0.7, camBand }), 0.7, camBand)).toBe(true);
+    expect(rowOf({})).toBe(bannerRow(0.7));
+  });
+});
+
+describe("dark stretches", () => {
+  const at = (from: number, yavgs: number[]) => yavgs.map((yavg, i) => ({ time: from + i * 0.2, yavg }));
+
+  test("signalstats metadata becomes samples at source time", () => {
+    const text =
+      "frame:0    pts:0       pts_time:0\nlavfi.signalstats.YAVG=25.8763\nframe:1    pts:1       pts_time:0.2\nlavfi.signalstats.YAVG=44.5\n";
+    expect(parseBrightness(text, 441)).toEqual([
+      { time: 441, yavg: 25.8763 },
+      { time: 441.2, yavg: 44.5 },
+    ]);
+  });
+
+  test("a run of samples that are dark and well under the clip's median is a stretch", () => {
+    const samples = at(436, [48, 48, 25, 25, 25, 25, 22, 48, 48, 48, 48, 48]);
+    expect(darkRanges(samples)).toEqual([{ start: 436.4, end: 437.4, kind: "dark" }]);
+  });
+
+  test("too short, not dark enough, or dark all along: no stretch", () => {
+    expect(darkRanges(at(0, [48, 25, 25, 48, 48, 48]))).toEqual([]);
+    expect(darkRanges(at(0, [48, 40, 40, 40, 40, 48]))).toEqual([]);
+    expect(
+      darkRanges(
+        at(
+          0,
+          Array.from({ length: 20 }, () => 25),
+        ),
+      ),
+    ).toEqual([]);
+    expect(darkRanges([])).toEqual([]);
+  });
+
+  test("a beat that opens on a dark stretch opens where it ends; one that ends in it ends where it starts", () => {
+    const avoid = [{ start: 110, end: 113.1, kind: "dark" as const }];
+    const opened = beatsFromAnswer({ story: "x", beats: [{ start: 10, end: 20 }] }, input({ avoid })).beats[0]!.beat;
+    expect([opened.start, opened.end]).toEqual([113.1, 120]);
+    const closed = beatsFromAnswer({ story: "x", beats: [{ start: 2, end: 12 }] }, input({ avoid })).beats[0]!.beat;
+    expect([closed.start, closed.end]).toEqual([102, 110]);
+    // Frozen stretches only guard the end, and a beat wholly inside a dark stretch is left alone.
+    const frozen = [{ start: 110, end: 113.1, kind: "frozen" as const }];
+    expect(
+      beatsFromAnswer({ story: "x", beats: [{ start: 10, end: 20 }] }, input({ avoid: frozen })).beats[0]!.beat.start,
+    ).toBe(110);
+    expect(
+      beatsFromAnswer({ story: "x", beats: [{ start: 10.5, end: 12.5 }] }, input({ avoid })).beats[0]!.beat.start,
+    ).toBe(110.5);
+    // The start only moves when the beat keeps a beat's minimum length.
+    expect(
+      beatsFromAnswer({ story: "x", beats: [{ start: 10, end: 13.2 }] }, input({ avoid })).beats[0]!.beat.start,
+    ).toBe(110);
+  });
+
+  test("avoidRanges adds the measured dark stretches, clipped to the clip", () => {
+    const dark = [{ start: 98, end: 101, kind: "dark" as const }];
+    const found = avoidRanges(
+      {
+        start: 100,
+        end: 130,
+        settings: DEFAULT_CLIP_SETTINGS,
+        render: { status: "idle", progress: 0 },
+        timeline: structuredClone(EMPTY_TIMELINE),
+      },
+      null,
+      [],
+      [],
+      dark,
+    );
+    expect(found).toEqual([{ start: 100, end: 101, kind: "dark" }]);
   });
 });

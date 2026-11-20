@@ -17,6 +17,12 @@ Start a few seconds before the action so viewers see the setup, and end right af
 Write each title as a short hook (under 60 characters) that names or teases what happens and that the clip really delivers. Write each reason as one sentence on why the moment works as a short. Give a high score only to moments you would post yourself.`;
 
 /**
+ * Appended after the user's highlight guidance (never replacing it) when the Advanced story plan is on: the later
+ * planner cuts a clip into beats, so the picker should favour moments that have the parts a story needs.
+ */
+export const ADVANCED_HIGHLIGHT_GUIDANCE = `Story shape: each short is later cut into 3 to 7 beats. Prefer moments with a clear setup, a payoff and a reaction that can be told in that many beats. Score a moment higher when the payoff is visual (something the viewer can see happen, such as a crash, a kill, a fail or a jump scare) and the reaction is the streamer's own. Avoid moments that only work with long context: if it needs a minute of explanation to land, leave it out.`;
+
+/**
  * How the reference gaming shorts are edited: one loud hook, punch-ins on the reaction and the play, a boom on the
  * impact, a teaser of the payoff. Editable like the other two prompts; the output format and limits stay in code.
  */
@@ -61,4 +67,5 @@ export const DEFAULT_PLAN_GUIDANCE = `You plan vertical gaming shorts as a story
 Open on the payoff: the first beat is a cold open of 1 to 3 seconds taken from the biggest moment (the crash, the kill, the scream). Beats never overlap, so that stretch is not played again: the next beat rewinds to the setup and plays up to the moment before it, and a later beat carries on after it with the reaction.
 Match the treatment to the feeling: shock gets the cold open with a rewind; mischief gets sneaky music and a shake at the fall; regret gets sad music, a cold grade and a slow push-in; danger gets chase music and a flash; doom gets slow motion and the streamer's real reaction. Use "none" when the moment carries itself.
 Speech decides the cuts: never start or end a beat in the middle of a word or a laugh. Lines marked "other" are not the streamer; keep a reply when it sets up or pays off the streamer's reaction.
-Keep it tight: 3 to 7 beats, no beat shorter than 1 second, and drop stretches where nothing happens. Music beds only from the library and only with a matching mood.`;
+Keep it tight: 3 to 7 beats, no beat shorter than 1 second, and drop stretches where nothing happens. Music beds only from the library and only with a matching mood.
+End the short on the payoff or the streamer's face, never on a still, frozen or black stretch of the game.`;

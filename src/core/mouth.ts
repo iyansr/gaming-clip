@@ -256,13 +256,25 @@ export async function sampleMouth(
 ): Promise<MouthSample[]> {
   const session = await getSession();
   const results: MouthSample[][] = new Array(windows.length);
+  // The first failure stops the other workers (and their ffmpeg children) instead of letting them run on.
+  const stop = new AbortController();
+  const inner = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
   let next = 0;
   const worker = async () => {
-    for (let index = next++; index < windows.length; index = next++) {
-      results[index] = await sampleWindow(session, sourcePath, webcam, windows[index]!, signal);
+    try {
+      for (let index = next++; index < windows.length && !inner.aborted; index = next++) {
+        results[index] = await sampleWindow(session, sourcePath, webcam, windows[index]!, inner);
+      }
+    } catch (error) {
+      stop.abort(error);
+      throw error;
     }
   };
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, windows.length) }, worker));
+  const settled = await Promise.allSettled(Array.from({ length: Math.min(CONCURRENCY, windows.length) }, worker));
+  signal?.throwIfAborted();
+  // Workers stopped by the first failure reject with that same error, so any rejection is the cause.
+  const failed = settled.find((outcome) => outcome.status === "rejected");
+  if (failed?.status === "rejected") throw failed.reason;
   return results.flat().toSorted((a, b) => a.time - b.time);
 }
 
@@ -352,6 +364,11 @@ export interface MouthVerdict {
    * More than one is normal: the diarizer often splits one person into several voices.
    */
   streamers: number[];
+  /**
+   * Voices with enough frames to be judged at all, whether or not the mouth moved for them. A voice that is
+   * judged and not a streamer is one whose speech coincided with a still mouth.
+   */
+  judged: number[];
   /** Mean activity while each speaker talks alone. */
   talking: Record<number, number>;
   /** Frames behind each mean. */
@@ -396,9 +413,9 @@ export function streamerByMouth(samples: MouthSample[], turns: Turn[]): MouthVer
     .map(Number)
     .filter((speaker) => frames[speaker]! >= MIN_FRAMES)
     .toSorted((a, b) => talking[b]! - talking[a]!);
-  const none: MouthVerdict = { streamers: [], talking, frames, quiet: quietMean };
+  const none: MouthVerdict = { streamers: [], judged: [], talking, frames, quiet: quietMean };
   if (quietMean === null && judged.length < 2) return none;
   const baseline = quietMean ?? talking[judged.at(-1)!]!;
   const streamers = judged.filter((speaker) => talking[speaker]! >= Math.max(MIN_ACTIVITY, baseline * MIN_LIFT));
-  return { ...none, streamers };
+  return { ...none, streamers, judged };
 }

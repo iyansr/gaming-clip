@@ -165,6 +165,68 @@ async function upload(
   return ((await res.json()) as { file: string }).file;
 }
 
+/** The helper types a JSON body as an object; a project list is really an array. */
+function firstProjectId(body: Record<string, unknown> | null): string {
+  const list: unknown = body;
+  if (!Array.isArray(list) || typeof list[0] !== "object" || list[0] === null) return "";
+  const id = (list[0] as { id?: unknown }).id;
+  return typeof id === "string" ? id : "";
+}
+
+function firstClip(body: Record<string, unknown> | null): Record<string, unknown> {
+  const clips = body?.clips;
+  if (!Array.isArray(clips) || typeof clips[0] !== "object" || clips[0] === null) return {};
+  // Narrowed by the checks above; the rest of the test reads fields with runtime assertions.
+  return clips[0] as Record<string, unknown>;
+}
+
+async function waitUntilIdle(projectId: string): Promise<void> {
+  // Integration test against a child server process: fake timers cannot reach it, so poll the condition itself.
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (!(await Bun.file(join(workspace, "projects", projectId, ".busy")).exists())) return;
+    await Bun.sleep(50);
+  }
+  throw new Error(`Project ${projectId} is still busy`);
+}
+
+/** Edits project.json directly, the only way a test can put a job marker there without running that job. */
+async function mutateProject(projectId: string, mutate: (project: Record<string, unknown>) => void): Promise<void> {
+  const file = join(workspace, "projects", projectId, "project.json");
+  const project = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+  mutate(project);
+  await writeFile(file, JSON.stringify(project, null, 2));
+}
+
+async function projectWithClip(server: Running): Promise<{ projectId: string; clipId: string }> {
+  const created = await json(server, "POST", "/api/projects", { inputs: ["/nonexistent/clip.mp4"] });
+  expect(created.status).toBe(201);
+  const projectId = firstProjectId(created.json);
+  expect(projectId).not.toBe("");
+  // The failed download job must let go of the project before the file is edited by hand. A source makes addClip
+  // possible without downloading anything.
+  await waitUntilIdle(projectId);
+  await mutateProject(projectId, (project) => {
+    project.source = {
+      input: "/nonexistent/clip.mp4",
+      videoId: null,
+      title: "Conflict fixture",
+      channel: "Test",
+      duration: 600,
+      width: 1280,
+      height: 720,
+      fps: 30,
+    };
+    const stages = project.stages;
+    if (stages && typeof stages === "object")
+      (stages as Record<string, unknown>).download = { status: "done", progress: 1 };
+  });
+  const added = await json(server, "POST", `/api/projects/${projectId}/clips`, { start: 1, end: 5, title: "conflict" });
+  expect(added.status).toBe(200);
+  const clipId = firstClip(added.json).id;
+  expect(typeof clipId).toBe("string");
+  return { projectId, clipId: clipId as string };
+}
+
 /** A silent WAV of at least `bytes` bytes: 44.1 kHz stereo, so 20 MB is a little over two minutes. */
 function longWav(bytes: number): Uint8Array<ArrayBuffer> {
   const rate = 44_100;
@@ -267,6 +329,74 @@ describe("Advanced off", () => {
 
     await server.stop();
   }, 90_000);
+});
+
+describe("clip job conflicts", () => {
+  test("render, edit and delete wait for a review or upload; review waits for a render", async () => {
+    const server = await start();
+    await advancedOn(server);
+    const { projectId, clipId } = await projectWithClip(server);
+    const clipPath = `/api/projects/${projectId}/clips/${clipId}`;
+
+    // A review is running: a new render would delete the file it reads, and editing would rewrite its clip.
+    await mutateProject(projectId, (project) => {
+      Object.assign(firstClip(project), { reviewJob: { status: "running", round: 1 } });
+    });
+    const renderBlocked = await json(server, "POST", `/api/projects/${projectId}/render`, { clipIds: [clipId] });
+    expect(renderBlocked.status).toBe(409);
+    expect(String(renderBlocked.json?.error)).toContain("review");
+
+    const patchBlocked = await json(server, "PATCH", clipPath, { title: "blocked" });
+    expect(patchBlocked.status).toBe(409);
+    expect(String(patchBlocked.json?.error)).toContain("review");
+    expect((await json(server, "DELETE", clipPath)).status).toBe(409);
+    expect(firstClip((await json(server, "GET", `/api/projects/${projectId}`)).json).title).toBe("conflict");
+
+    // An upload is reading the file.
+    await mutateProject(projectId, (project) => {
+      const clip = firstClip(project);
+      delete clip.reviewJob;
+      clip.posts = [
+        {
+          platform: "youtube",
+          status: "uploading",
+          postedAt: new Date().toISOString(),
+          renderedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ];
+    });
+    const renderDuringUpload = await json(server, "POST", `/api/projects/${projectId}/render`, { clipIds: [clipId] });
+    expect(renderDuringUpload.status).toBe(409);
+    expect(String(renderDuringUpload.json?.error)).toContain("upload");
+    expect((await json(server, "PATCH", clipPath, { title: "blocked" })).status).toBe(409);
+    expect((await json(server, "DELETE", clipPath)).status).toBe(409);
+
+    // A queued render owns the clip: the review must not plan over it.
+    await mutateProject(projectId, (project) => {
+      const clip = firstClip(project);
+      delete clip.posts;
+      clip.render = { status: "queued", progress: 0 };
+    });
+    const configured = await json(server, "PATCH", "/api/settings", {
+      advancedMode: true,
+      advReview: true,
+      aiMode: "command",
+      llmCommandPreset: "claude",
+    });
+    expect(configured.status).toBe(200);
+    const reviewBlocked = await json(server, "POST", `${clipPath}/review`, {});
+    expect(reviewBlocked.status).toBe(409);
+    expect(String(reviewBlocked.json?.error)).toContain("rendering");
+
+    // With the marker gone the edit goes through again.
+    await mutateProject(projectId, (project) => {
+      Object.assign(firstClip(project), { render: { status: "idle", progress: 0 } });
+    });
+    const allowed = await json(server, "PATCH", clipPath, { title: "allowed" });
+    expect(allowed.status).toBe(200);
+    expect((await json(server, "DELETE", `/api/projects/${projectId}`)).status).toBe(204);
+    await server.stop();
+  }, 120_000);
 });
 
 describe("accounts", () => {

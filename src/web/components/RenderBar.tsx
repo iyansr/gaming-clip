@@ -3,6 +3,7 @@ import { useState } from "react";
 
 import type { Clip, Project } from "../../shared/types";
 import { api } from "../lib/api";
+import { clipJobBusy } from "../lib/hooks";
 import { useToast } from "../lib/toast";
 import { Button, ProgressBar } from "./ui";
 
@@ -19,9 +20,12 @@ export function RenderBar({ project, clips, flushAll, applyProject }: Props) {
   const [batchIds, setBatchIds] = useState<string[]>([]);
   const active = clips.filter((c) => c.render.status === "queued" || c.render.status === "rendering");
   const finished = clips.filter((c) => c.render.status === "done").length;
-  const todo = clips.filter(
+  const wanted = clips.filter(
     (c) => c.selected && c.render.status !== "done" && c.render.status !== "queued" && c.render.status !== "rendering",
   );
+  // A clip held by a review or an upload cannot be rendered now (the server refuses it too).
+  const todo = wanted.filter((c) => clipJobBusy(c) === null);
+  const skipped = wanted.length - todo.length;
   // Clips of the batch started from this page, plus anything queued by someone else (CLI, other tab).
   const batch = clips.filter(
     (c) => batchIds.includes(c.id) || c.render.status === "queued" || c.render.status === "rendering",
@@ -42,6 +46,7 @@ export function RenderBar({ project, clips, flushAll, applyProject }: Props) {
       const ids = todo.map((c) => c.id);
       applyProject(await api.render(project.id, ids));
       setBatchIds(ids);
+      if (skipped > 0) toast.info(`${skipped} clip${skipped === 1 ? "" : "s"} skipped: a review or upload is running.`);
     } catch (e) {
       toast.error(e);
     } finally {
@@ -82,10 +87,12 @@ export function RenderBar({ project, clips, flushAll, applyProject }: Props) {
           </Button>
           <span className="text-xs text-zinc-400">
             {todo.length === 0
-              ? clips.some((c) => c.selected)
-                ? "Every selected clip is already rendered."
-                : "Tick clips in the list to render them."
-              : "Renders a couple of clips at a time."}
+              ? skipped > 0
+                ? `${skipped} selected clip${skipped === 1 ? " is" : "s are"} waiting for a review or upload to finish.`
+                : clips.some((c) => c.selected)
+                  ? "Every selected clip is already rendered."
+                  : "Tick clips in the list to render them."
+              : `Renders a couple of clips at a time.${skipped > 0 ? ` ${skipped} selected clip${skipped === 1 ? " is" : "s are"} skipped: a review or upload is running.` : ""}`}
           </span>
         </>
       )}

@@ -1,5 +1,6 @@
 /** ElevenLabs speech-to-text (Scribe): one call returns the words with timestamps and who said each. */
 import type { Segment, Transcript, Word } from "../shared/types";
+import { cleanAudioEvents, normalizeAudioLabel } from "./audiotags";
 import type { Turn } from "./mouth";
 import { elevenLabsKey } from "./settings";
 import { fitToTimeline, NO_SPACE_LANGUAGES, sentenceSegments } from "./transcribe";
@@ -138,7 +139,26 @@ export function mapElevenLabsResponse(
   }
   flush();
 
-  return { transcript: { language, model: ELEVENLABS_STT_MODEL, segments }, turns, warnings };
+  // Sounds (laughter, applause, ...) stay out of the words and captions; they are read as events.
+  const audioEvents = cleanAudioEvents(
+    (response.words ?? []).flatMap((row) => {
+      if (row.type !== "audio_event") return [];
+      const start = row.start ?? row.end;
+      return start == null ? [] : [{ start, end: row.end ?? start, label: normalizeAudioLabel(row.text) }];
+    }),
+    duration,
+  );
+
+  return {
+    transcript: {
+      language,
+      model: ELEVENLABS_STT_MODEL,
+      segments,
+      ...(audioEvents.length > 0 ? { audioEvents } : {}),
+    },
+    turns,
+    warnings,
+  };
 }
 
 /**
@@ -160,8 +180,8 @@ export async function transcribeWithElevenLabs(
   form.append("model_id", ELEVENLABS_STT_MODEL);
   form.append("diarize", "true");
   form.append("timestamps_granularity", "word");
-  // Laughter and footsteps would show up as caption words; whisper's transcript has none either.
-  form.append("tag_audio_events", "false");
+  // Laughter, screams and the like come back as separate `audio_event` rows, never as caption words.
+  form.append("tag_audio_events", "true");
   if (input.language && input.language !== "auto") form.append("language_code", input.language);
   form.append("file", Bun.file(input.audioPath), "audio.wav");
 

@@ -1174,12 +1174,19 @@ export interface PipelineOptions {
 
 type Report = (progress: number, message?: string) => void;
 
+/** What one pipeline run carries from stage to stage. */
+interface RunState {
+  /** Set by the highlights stage when it already found the facecam and labelled the speakers (and committed both). */
+  earlySpeakers?: { message: string };
+}
+
 interface StageContext {
   project: Project;
   paths: ProjectPaths;
   opts: PipelineOptions;
   report: Report;
   signal: AbortSignal | undefined;
+  run: RunState;
 }
 
 interface StageResult {
@@ -1201,6 +1208,71 @@ async function readJson<T>(path: string, what: string): Promise<T> {
 
 /** Share of the highlights stage's progress bar that measuring the source's events takes (Advanced, events). */
 const EVENTS_SHARE = 0.4;
+/** Share of the highlights stage's progress bar that finding the facecam and labelling the speakers takes (Advanced, speakers). */
+const EARLY_SPEAKERS_SHARE = 0.3;
+
+/** The webcam stage looks for the facecam when the project's webcam is auto-detected, or when the run starts there. */
+export function webcamNeedsDetection(project: Pick<Project, "webcam">, from: StageId | undefined): boolean {
+  return project.webcam.source === "auto" || from === "webcam";
+}
+
+/** What the webcam stage shows when it is done. */
+function webcamMessage(project: Project, detected: Webcam | null): string {
+  if (detected) {
+    return detected.rect ? `webcam found (${Math.round(detected.confidence * 100)}%)` : "no webcam found";
+  }
+  return project.webcam.source === "manual" ? "kept manual rect" : "kept: no webcam";
+}
+
+/** What the highlights stage found out ahead of the webcam stage. */
+interface EarlySpeakers {
+  /** The facecam found now; null = the project's own webcam (manual, or none) was used. */
+  detected: Webcam | null;
+  message: string;
+  warnings: string[];
+}
+
+/**
+ * Highlights need speaker labels, but the labels need the facecam (mouth movement picks the streamer). So in Advanced
+ * mode with speakers on, the highlights stage does the webcam stage's two jobs first: detect the facecam (or keep a
+ * manual/none choice) and label the transcript. Returns null, doing nothing, when the feature is off, the transcribe
+ * stage left no turns, or the transcript is already labelled. The webcam stage then reuses this (see `RunState`).
+ * `detect` is the facecam detector (a seam for tests).
+ */
+export async function labelSpeakersEarly(
+  project: Project,
+  paths: ProjectPaths,
+  transcript: Transcript,
+  opts: PipelineOptions,
+  report: Report,
+  signal: AbortSignal | undefined,
+  detect: typeof detectWebcam = detectWebcam,
+): Promise<EarlySpeakers | null> {
+  if (advancedSpeakers(opts.advanced) === "off" || transcript.speakers) return null;
+  if (!(await Bun.file(paths.speakers).exists())) return null;
+  const detected = webcamNeedsDetection(project, opts.from)
+    ? await detect(
+        paths.source,
+        requireSource(project),
+        (progress) => report(0.6 * progress, "Finding the facecam"),
+        signal,
+      )
+    : null;
+  const speakers = await labelSpeakers(
+    project,
+    paths,
+    detected ? detected.rect : project.webcam.rect,
+    opts,
+    (progress, message) => report(0.6 + 0.4 * progress, message),
+    signal,
+  );
+  const message = webcamMessage(project, detected);
+  return {
+    detected,
+    message: speakers.message ? `${message}; ${speakers.message}` : message,
+    warnings: speakers.warnings,
+  };
+}
 
 const STAGES: Record<StageId, (ctx: StageContext) => Promise<StageResult>> = {
   async download({ project, paths, report, signal }) {
@@ -1314,20 +1386,35 @@ const STAGES: Record<StageId, (ctx: StageContext) => Promise<StageResult>> = {
     };
   },
 
-  async highlights({ project, paths, opts, report, signal }) {
+  async highlights({ project, paths, opts, report, signal, run }) {
     if (opts.skipHighlights) return { message: "skipped" };
     const source = requireSource(project);
-    const transcript = await readJson<Transcript>(paths.transcript, "transcript");
+    let transcript = await readJson<Transcript>(paths.transcript, "transcript");
     const loudness = await readJson<LoudnessEnvelope>(paths.loudness, "loudness envelope");
     const warnings: string[] = [];
-    // Events (Advanced): measured once per download, then read from events.json; they take the first part of the bar.
+    // Speakers (Advanced): labelled now, because highlights read the labels; the webcam stage then reuses the result.
+    const early = await labelSpeakersEarly(
+      project,
+      paths,
+      transcript,
+      opts,
+      (progress, message) => report(progress * EARLY_SPEAKERS_SHARE, message),
+      signal,
+    );
+    if (early) {
+      run.earlySpeakers = { message: `${early.message} (before highlights)` };
+      transcript = await readJson<Transcript>(paths.transcript, "transcript");
+    }
+    const base = early ? EARLY_SPEAKERS_SHARE : 0;
+    const eventsEnd = base + (1 - base) * EVENTS_SHARE;
+    // Events (Advanced): measured once per download, then read from events.json; they take the next part of the bar.
     let events: SourceEvents | undefined;
     if (advancedOn("events", opts.advanced)) {
       try {
         events = await loadOrAnalyzeEvents(
           paths,
           source.duration,
-          (progress) => report(progress * EVENTS_SHARE, "Analyzing events"),
+          (progress) => report(base + (eventsEnd - base) * progress, "Analyzing events"),
           signal,
         );
       } catch (error) {
@@ -1337,6 +1424,7 @@ const STAGES: Record<StageId, (ctx: StageContext) => Promise<StageResult>> = {
         );
       }
     }
+    const afterEvents = events ? eventsEnd : base;
     const result = await findHighlights(
       {
         transcript,
@@ -1345,8 +1433,11 @@ const STAGES: Record<StageId, (ctx: StageContext) => Promise<StageResult>> = {
         title: source.title,
         options: project.options,
         ...(events ? { events } : {}),
+        ...(advancedSpeakers(opts.advanced) !== "off" ? { speakerMarks: true } : {}),
+        ...(advancedOn("events", opts.advanced) ? { audioTags: true, frameSource: paths.source } : {}),
+        ...(advancedOn("storyPlan", opts.advanced) ? { storyGuidance: true } : {}),
       },
-      (progress) => report(events ? EVENTS_SHARE + (1 - EVENTS_SHARE) * progress : progress),
+      (progress) => report(afterEvents + (1 - afterEvents) * progress),
       signal,
     );
     warnings.push(...result.warnings.map((warning) => WARNING_PREFIX.highlights + warning));
@@ -1368,32 +1459,45 @@ const STAGES: Record<StageId, (ctx: StageContext) => Promise<StageResult>> = {
         const removed = replaceGeneratedClips(p, picks, result.engine);
         p.highlightEngine = result.engine;
         replaceWarnings(p, [WARNING_PREFIX.highlights], warnings);
-        return removed.flatMap((clip) => [clip.render.file, clip.thumbnail.file]);
+        const stale = removed
+          .flatMap((clip) => [clip.render.file, clip.thumbnail.file])
+          .filter((file): file is string => file !== undefined);
+        if (early) {
+          // What the webcam stage would have committed.
+          replaceWarnings(
+            p,
+            [WARNING_PREFIX.speakers],
+            early.warnings.map((warning) => WARNING_PREFIX.speakers + warning),
+          );
+          if (early.detected) {
+            invalidateWebcamClips(p, early.detected, stale, false);
+            p.webcam = early.detected;
+          }
+        }
+        return stale;
       },
     };
   },
 
-  async webcam({ project, paths, opts, report, signal }) {
-    const detected =
-      project.webcam.source !== "auto" && opts.from !== "webcam"
-        ? null
-        : await detectWebcam(paths.source, requireSource(project), (progress) => report(0.7 * progress), signal);
+  async webcam({ project, paths, opts, report, signal, run }) {
+    // Done already by the highlights stage (Advanced, speakers): its commit stored the facecam and the warnings.
+    if (run.earlySpeakers) return { message: run.earlySpeakers.message };
+    // Progress is split with the speaker labels only when they will run.
+    const labelling = advancedSpeakers(opts.advanced) !== "off" && (await Bun.file(paths.speakers).exists());
+    const detectShare = labelling ? 0.7 : 1;
+    const detected = webcamNeedsDetection(project, opts.from)
+      ? await detectWebcam(paths.source, requireSource(project), (progress) => report(detectShare * progress), signal)
+      : null;
     const rect = detected ? detected.rect : project.webcam.rect;
     const speakers = await labelSpeakers(
       project,
       paths,
       rect,
       opts,
-      (progress, message) => report(0.7 + 0.3 * progress, message),
+      (progress, message) => report(detectShare + (1 - detectShare) * progress, message),
       signal,
     );
-    const message = detected
-      ? detected.rect
-        ? `webcam found (${Math.round(detected.confidence * 100)}%)`
-        : "no webcam found"
-      : project.webcam.source === "manual"
-        ? "kept manual rect"
-        : "kept: no webcam";
+    const message = webcamMessage(project, detected);
     return {
       message: speakers.message ? `${message}; ${speakers.message}` : message,
       commit(p) {
@@ -1455,7 +1559,13 @@ async function labelSpeakers(
   }
 }
 
-async function runStage(id: string, stage: StageId, opts: PipelineOptions, signal?: AbortSignal): Promise<void> {
+async function runStage(
+  id: string,
+  stage: StageId,
+  opts: PipelineOptions,
+  run: RunState,
+  signal?: AbortSignal,
+): Promise<void> {
   const project = await updateProject(id, (p) => {
     p.stages[stage] = { status: "running", progress: 0 };
   });
@@ -1468,7 +1578,7 @@ async function runStage(id: string, stage: StageId, opts: PipelineOptions, signa
     });
   let dropped: (string | undefined)[] = [];
   try {
-    const result = await STAGES[stage]({ project, paths: projectPaths(id), opts, report, signal });
+    const result = await STAGES[stage]({ project, paths: projectPaths(id), opts, report, signal, run });
     await push.flush();
     await updateProject(id, (p) => {
       p.stages[stage] = { status: "done", progress: 1, ...(result.message ? { message: result.message } : {}) };
@@ -1499,9 +1609,10 @@ export async function runPipeline(id: string, opts: PipelineOptions = {}, signal
     const project = await updateProject(id, (p) => resetStages(p, opts.from));
     const begin = STAGE_ORDER.findIndex((stage) => project.stages[stage].status !== "done");
     if (begin === -1) return project;
+    const run: RunState = {};
     for (const stage of STAGE_ORDER.slice(begin)) {
       signal?.throwIfAborted();
-      await runStage(id, stage, opts, signal);
+      await runStage(id, stage, opts, run, signal);
     }
     return await updateProject(id, () => {});
   } finally {

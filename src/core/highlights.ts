@@ -1,15 +1,22 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import type {
   HighlightEngine,
   LoudnessEnvelope,
   ProjectOptions,
   Segment,
   SourceEvents,
+  Speaker,
   Transcript,
   Word,
 } from "../shared/types";
 import { impactLabel, quietShare } from "./analyze";
-import { chatJson, type ChatMessage } from "./llm";
-import { DEFAULT_HIGHLIGHT_GUIDANCE } from "./prompts";
+import { audioEventsOf, type AudioEvent } from "./audiotags";
+import { grabJpeg } from "./frames";
+import { chatJson, LlmImagesUnsupportedError, llmSupportsImages, type ChatMessage, type ChatPart } from "./llm";
+import { ADVANCED_HIGHLIGHT_GUIDANCE, DEFAULT_HIGHLIGHT_GUIDANCE } from "./prompts";
 import { getSettings, llmConfigured } from "./settings";
 
 export interface HighlightCandidate {
@@ -29,6 +36,17 @@ export interface HighlightInput {
   options: ProjectOptions;
   /** Impacts and quiet stretches of the source (Advanced mode); null or absent = the transcript carries no such marks. */
   events?: SourceEvents | null;
+  /** Advanced (speakers on): the transcript the AI reads shows speaker labels, where the words carry them. */
+  speakerMarks?: boolean;
+  /** Advanced (events on): non-speech sounds (`audioEventsOf`) are marked in the transcript the AI reads. */
+  audioTags?: boolean;
+  /** Advanced (story plan on): the guidance gets the setup, payoff and reaction block appended. */
+  storyGuidance?: boolean;
+  /**
+   * Advanced (events on): path of the source video. Each AI call then carries a few frames taken at the strongest
+   * impacts and LOUD peaks of its chunk, when the AI can read images (see FRAMES_PER_CHUNK).
+   */
+  frameSource?: string;
 }
 
 export interface HighlightResult {
@@ -78,6 +96,19 @@ const AUTO_MIN_EXCITE = 1;
 const AUTO_PEAK_SIGMA = 0.5;
 const LLM_CONCURRENCY = 3;
 const AUTO_CHUNK_SECONDS_PER_CLIP = 180;
+/**
+ * Frame budget of the Advanced highlight AI. At most FRAMES_PER_CHUNK frames go with one chunk call, and at most
+ * MAX_FRAMES_TOTAL over the whole video: a 3-hour stream splits into dozens of chunks, so the per-chunk count shrinks
+ * (MAX_FRAMES_TOTAL / chunks, rounded down) instead of the cost growing with the video. At 384 px wide a frame is
+ * about 110 image tokens, so the whole budget stays near 13k tokens. Chosen frames are at least FRAME_MIN_GAP apart.
+ */
+const FRAMES_PER_CHUNK = 6;
+const MAX_FRAMES_TOTAL = 120;
+const FRAME_WIDTH = 384;
+const FRAME_MIN_GAP = 3;
+/** An audio tag counts for a line or gap when it overlaps it by at least this long; a gap needs this much room for a line of its own. */
+const AUDIO_TAG_MIN_OVERLAP = 0.1;
+const AUDIO_GAP_MIN = 0.5;
 
 const HYPE_PHRASES = [
   "oh my god",
@@ -600,6 +631,8 @@ interface TranscriptLine {
   text: string;
   /** How many identical consecutive lines this one stands for. */
   repeats: number;
+  /** Who spoke the line (Advanced, speakers); absent = not labelled or labels off. */
+  speaker?: Speaker;
 }
 
 /** A long segment as lines of at most MAX_LINE_SECONDS, cut at pauses and sentence ends; short ones stay whole. */
@@ -640,7 +673,13 @@ function collapseRepeats(lines: TranscriptLine[]): TranscriptLine[] {
   for (const line of lines) {
     const last = out.at(-1);
     const key = normalizeLine(line.text);
-    if (last && key !== "" && key === normalizeLine(last.text) && line.start - last.end <= REPEAT_GAP_SECONDS) {
+    if (
+      last &&
+      key !== "" &&
+      key === normalizeLine(last.text) &&
+      line.speaker === last.speaker &&
+      line.start - last.end <= REPEAT_GAP_SECONDS
+    ) {
       last.end = Math.max(last.end, line.end);
       last.repeats += line.repeats;
     } else {
@@ -650,29 +689,115 @@ function collapseRepeats(lines: TranscriptLine[]): TranscriptLine[] {
   return out;
 }
 
+/** What the AI-facing transcript shows beyond text and LOUD marks (Advanced: speakers, events). */
+export interface TranscriptMarks {
+  /** Lines carry `streamer:` / `other:`; lines of mixed speakers are split by speaker. */
+  speakers: boolean;
+  /** Non-speech sounds (`laughter`, `screaming`) marked on lines and gaps; empty = none shown. */
+  audioTags: AudioEvent[];
+}
+
+export const NO_MARKS: TranscriptMarks = { speakers: false, audioTags: [] };
+
+/**
+ * The marks a transcript can show. Speaker labels need `gates.speakers` and a word that carries one; audio tags need
+ * `gates.audioTags` (the Advanced events gate) and are read with `audioEventsOf`. Both gates false = the plain transcript.
+ */
+export function transcriptMarks(
+  transcript: Transcript,
+  gates: { speakers?: boolean; audioTags?: boolean },
+): TranscriptMarks {
+  return {
+    speakers:
+      !!gates.speakers &&
+      transcript.segments.some((segment) => segment.words.some((word) => word.speaker !== undefined)),
+    audioTags: gates.audioTags ? audioEventsOf(transcript) : [],
+  };
+}
+
+/** A transcript piece spoken by one voice. */
+export type SpokenPiece = Segment & { speaker?: Speaker };
+
+/**
+ * A segment as one piece per run of words by the same speaker. A word without a label joins the run before it. A
+ * segment whose words carry no label stays whole, with no speaker.
+ */
+export function speakerSegments(segment: Segment): SpokenPiece[] {
+  const words = segment.words.filter((word) => word.text.trim() !== "");
+  if (!words.some((word) => word.speaker !== undefined)) return [segment];
+  const runs: { speaker: Speaker | undefined; words: Word[] }[] = [];
+  for (const word of words) {
+    const current = runs.at(-1);
+    if (current && (word.speaker === undefined || word.speaker === current.speaker)) current.words.push(word);
+    else runs.push({ speaker: word.speaker, words: [word] });
+  }
+  if (runs.length === 1) return [{ ...segment, speaker: runs[0]!.speaker }];
+  return runs.map((run) => ({
+    start: run.words[0]!.start,
+    end: run.words.at(-1)!.end,
+    text: run.words.map((word) => word.text.trim()).join(" "),
+    words: run.words,
+    speaker: run.speaker,
+  }));
+}
+
+/**
+ * The sound names of `events` that overlap [from, to] (at least AUDIO_TAG_MIN_OVERLAP), in order, without repeats and
+ * joined by ", "; null when none. Shared by the three transcript formatters (highlights, planner, autoedit).
+ */
+export function audioTagLabel(events: readonly AudioEvent[] | undefined, from: number, to: number): string | null {
+  if (!events?.length) return null;
+  const labels = new Set<string>();
+  for (const event of events) {
+    if (Math.min(event.end, to) - Math.max(event.start, from) >= AUDIO_TAG_MIN_OVERLAP) labels.add(event.label);
+  }
+  return labels.size === 0 ? null : [...labels].join(", ");
+}
+
+/** `MM:SS.s`, or `HH:MM:SS.s` when `withHours`: the timestamp format of the transcript lines. */
+export function clockLabel(seconds: number, withHours: boolean): string {
+  const tenths = Math.max(0, Math.round(seconds * 10));
+  const hours = Math.floor(tenths / 36_000);
+  const minutes = Math.floor((tenths % 36_000) / 600);
+  const secs = ((tenths % 600) / 10).toFixed(1).padStart(4, "0");
+  return withHours
+    ? `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${secs}`
+    : `${String(Math.floor(tenths / 600)).padStart(2, "0")}:${secs}`;
+}
+
+/** Median of the audible part of the loudness envelope: the level LOUD marks are measured against; null without sound. */
+export function loudBaseline(loudness: LoudnessEnvelope | null): number | null {
+  if (!loudness) return null;
+  const audible = loudness.rms.filter((value) => value > AUDIBLE_DB);
+  return audible.length ? median(audible) : null;
+}
+
 export function formatTranscript(
   transcript: Transcript,
   loudness: LoudnessEnvelope | null,
   range?: { from: number; to: number },
   events?: SourceEvents | null,
+  marks: TranscriptMarks = NO_MARKS,
 ): string {
   const inRange = (item: { start: number; end: number }) => !range || (item.end > range.from && item.start < range.to);
+  const sorted = transcript.segments.filter(inRange).sort((a, b) => a.start - b.start);
+  const pieces: SpokenPiece[] = marks.speakers ? sorted.flatMap(speakerSegments) : sorted;
   const segments = collapseRepeats(
-    transcript.segments
-      .filter(inRange)
-      .sort((a, b) => a.start - b.start)
-      .flatMap(splitSegment)
+    pieces
+      .flatMap((piece) => {
+        const lines = splitSegment(piece);
+        return piece.speaker ? lines.map((line) => ({ ...line, speaker: piece.speaker })) : lines;
+      })
       .filter(inRange),
   );
+  const tags = marks.audioTags.length > 0 ? marks.audioTags : undefined;
 
-  let baseline: number | null = null;
   let envelopeEnd = 0;
   let step = 0.5;
+  const baseline = loudBaseline(loudness);
   if (loudness) {
     step = loudness.step > 0 ? loudness.step : 0.5;
     envelopeEnd = loudness.rms.length * step;
-    const audible = loudness.rms.filter((value) => value > AUDIBLE_DB);
-    baseline = audible.length ? median(audible) : null;
   }
   const lastSegmentEnd = segments.reduce((max, segment) => Math.max(max, segment.end), 0);
   const videoEnd = Math.max(range?.to ?? 0, envelopeEnd, lastSegmentEnd);
@@ -703,14 +828,18 @@ export function formatTranscript(
     const quiet = gap && quietShare(events, from, to) >= QUIET_GAP_SHARE ? "quiet" : null;
     return [impactLabel(events, from, to), quiet];
   };
-  const formatTime = (seconds: number): string => {
-    const tenths = Math.max(0, Math.round(seconds * 10));
-    const hours = Math.floor(tenths / 36_000);
-    const minutes = Math.floor((tenths % 36_000) / 600);
-    const secs = ((tenths % 600) / 10).toFixed(1).padStart(4, "0");
-    return withHours
-      ? `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${secs}`
-      : `${String(Math.floor(tenths / 600)).padStart(2, "0")}:${secs}`;
+  const formatTime = (seconds: number): string => clockLabel(seconds, withHours);
+  /** One line per non-speech sound inside a gap (a gap can be long, so a sound keeps its own time). */
+  const soundLines = (from: number, to: number): string[] => {
+    if (!tags || to - from < AUDIO_GAP_MIN) return [];
+    const inside = (event: AudioEvent) =>
+      Math.min(event.end, to) - Math.max(event.start, from) >= AUDIO_TAG_MIN_OVERLAP;
+    return tags
+      .filter(inside)
+      .map(
+        (event) =>
+          `[${formatTime(Math.max(event.start, from))} -> ${formatTime(Math.min(event.end, to))}] (no speech, ${event.label})`,
+      );
   };
 
   const lines: string[] = [];
@@ -725,15 +854,18 @@ export function formatTranscript(
         .join(", ");
       if (label) lines.push(`[${formatTime(cursor)} -> ${formatTime(segment.start)}] (no speech, ${label})`);
     }
+    lines.push(...soundLines(cursor, segment.start));
     const notes = [
       segment.repeats > 1 ? `repeated ${segment.repeats}x` : null,
       loudLabel(segment.start, segment.end),
       ...eventNotes(segment.start, segment.end, false),
+      audioTagLabel(tags, segment.start, segment.end),
     ]
       .filter(Boolean)
       .join(", ");
+    const who = segment.speaker ? `${segment.speaker}: ` : "";
     lines.push(
-      `[${formatTime(segment.start)} -> ${formatTime(segment.end)}] ${segment.text}${notes ? ` (${notes})` : ""}`,
+      `[${formatTime(segment.start)} -> ${formatTime(segment.end)}] ${who}${segment.text}${notes ? ` (${notes})` : ""}`,
     );
     cursor = Math.max(cursor, segment.end);
   }
@@ -741,6 +873,7 @@ export function formatTranscript(
     const label = [loudLabel(cursor, endBound), ...eventNotes(cursor, endBound, true)].filter(Boolean).join(", ");
     if (label) lines.push(`[${formatTime(cursor)} -> ${formatTime(endBound)}] (no speech, ${label})`);
   }
+  lines.push(...soundLines(cursor, endBound));
   return lines.join("\n");
 }
 
@@ -914,6 +1047,7 @@ export function llmPrompt(
   target: number | null,
   guidance: string = DEFAULT_HIGHLIGHT_GUIDANCE,
   withEvents = false,
+  marks: TranscriptMarks = NO_MARKS,
 ): string {
   const countLine =
     target === null
@@ -943,11 +1077,89 @@ export function llmPrompt(
           '"IMPACT" marks a moment with a low-frequency thud on a sudden change of picture (a crash, a hit, an explosion, a jump scare); "IMPACT xN" means several. "quiet" on a no-speech line means the audio there is silent.',
         ]
       : []),
+    ...(marks.speakers
+      ? [
+          'Lines may start with "streamer:" (the person on the facecam: the short is about their reactions) or "other:" (any other voice: a friend in a call, a game character, a video playing). A line with no label could not be attributed.',
+        ]
+      : []),
+    ...(marks.audioTags.length > 0
+      ? [
+          'Lowercase sound names inside the parentheses, such as "laughter" or "screaming", are non-speech sounds heard in that line or gap; a gap line like "(no speech, laughter)" is a sound with nobody talking. A laugh or scream right after a line often marks its payoff.',
+        ]
+      : []),
     'Reply with JSON only, no prose: {"clips":[{"start":number,"end":number,"title":string,"reason":string,"score":number}]} where score is 0-100.',
     "",
     "Transcript chunk:",
     chunk.text,
   ].join("\n");
+}
+
+/** A frame sent with a chunk: its time in seconds on the source, what marks it, and the JPEG on disk. */
+export interface HighlightFrame {
+  time: number;
+  label: string;
+  path: string;
+}
+
+/**
+ * Messages of one chunk call. Without frames the user message is the plain prompt string; with frames it is the
+ * prompt, then each frame as a labelled image (labels use the transcript's timestamp format).
+ */
+export function highlightMessages(prompt: string, frames: HighlightFrame[], withHours: boolean): ChatMessage[] {
+  if (frames.length === 0) return [LLM_SYSTEM, { role: "user", content: prompt }];
+  const parts: ChatPart[] = [
+    { type: "text", text: prompt },
+    {
+      type: "text",
+      text: "Frames from this chunk follow, each at the video time shown: use them to judge whether the payoff is something you can see.",
+    },
+  ];
+  for (const frame of frames) {
+    parts.push({ type: "text", text: `Frame at ${clockLabel(frame.time, withHours)} (${frame.label}):` });
+    parts.push({ type: "image", path: frame.path });
+  }
+  return [LLM_SYSTEM, { role: "user", content: parts }];
+}
+
+/**
+ * Up to `count` moments of [from, to] worth a frame: source impacts (score = strength, 0..1) and LOUD peaks (local
+ * maxima at least LOUD_MARKER_DB over the baseline; score = how far over it, +30 dB = 1). Strongest first, at least
+ * FRAME_MIN_GAP apart, returned in time order.
+ */
+export function frameSpots(
+  range: { from: number; to: number },
+  events: SourceEvents | null | undefined,
+  loudness: LoudnessEnvelope | null,
+  baseline: number | null,
+  count: number,
+): { time: number; label: string }[] {
+  if (count <= 0) return [];
+  const found: { time: number; label: string; score: number }[] = [];
+  for (const impact of events?.impacts ?? []) {
+    if (impact.time >= range.from && impact.time <= range.to) {
+      found.push({ time: impact.time, label: "IMPACT", score: impact.strength });
+    }
+  }
+  if (loudness && baseline !== null) {
+    const step = loudness.step > 0 ? loudness.step : 0.5;
+    const { rms } = loudness;
+    const first = Math.max(1, Math.ceil(range.from / step));
+    for (let i = first; i < rms.length - 1 && i * step <= range.to; i++) {
+      const diff = rms[i]! - baseline;
+      if (diff < LOUD_MARKER_DB || rms[i]! < rms[i - 1]! || rms[i]! <= rms[i + 1]!) continue;
+      found.push({
+        time: i * step,
+        label: `LOUD +${Math.round(diff)}dB`,
+        score: clamp((diff - LOUD_MARKER_DB) / 21, 0, 1),
+      });
+    }
+  }
+  const picked: typeof found = [];
+  for (const spot of found.toSorted((a, b) => b.score - a.score || a.time - b.time)) {
+    if (picked.length >= count) break;
+    if (picked.every((other) => Math.abs(other.time - spot.time) >= FRAME_MIN_GAP)) picked.push(spot);
+  }
+  return picked.toSorted((a, b) => a.time - b.time).map(({ time, label }) => ({ time, label }));
 }
 
 async function llmHighlights(
@@ -957,11 +1169,51 @@ async function llmHighlights(
   signal?: AbortSignal,
 ): Promise<HighlightResult> {
   const auto = input.options.clipCount === null;
-  const text = formatTranscript(input.transcript, input.loudness, undefined, input.events);
+  const marks = transcriptMarks(input.transcript, { speakers: input.speakerMarks, audioTags: input.audioTags });
+  const text = formatTranscript(input.transcript, input.loudness, undefined, input.events, marks);
   const chunks = chunkTranscript(text, MAX_TRANSCRIPT_CHUNK);
   if (!chunks.length) chunks.push({ text: "(no transcript)", start: 0, end: input.duration });
   const targets = auto ? null : allocateCounts(chunks, input.options.clipCount!);
-  const guidance = getSettings().values.highlightPrompt || DEFAULT_HIGHLIGHT_GUIDANCE;
+  const saved = getSettings().values.highlightPrompt || DEFAULT_HIGHLIGHT_GUIDANCE;
+  const guidance = input.storyGuidance ? `${saved.trim()}\n\n${ADVANCED_HIGHLIGHT_GUIDANCE}` : saved;
+  const withHours = input.duration >= 3600;
+
+  // Frames (Advanced): a few per chunk, bounded for the whole video; text-only once the AI refuses images.
+  const frameSource = input.frameSource && llmSupportsImages("highlights") ? input.frameSource : null;
+  const framesPerChunk = Math.min(FRAMES_PER_CHUNK, Math.floor(MAX_FRAMES_TOTAL / chunks.length));
+  const baseline = loudBaseline(input.loudness);
+  const scratch: { dir: Promise<string> | null } = { dir: null };
+  let imagesRefused = false;
+  const grabFrames = async (index: number): Promise<HighlightFrame[]> => {
+    if (!frameSource || imagesRefused) return [];
+    const chunk = chunks[index]!;
+    const spots = frameSpots(
+      { from: chunk.start, to: chunk.end },
+      input.events,
+      input.loudness,
+      baseline,
+      framesPerChunk,
+    );
+    if (spots.length === 0) return [];
+    scratch.dir ??= mkdtemp(join(tmpdir(), "gclip-hl-"));
+    const dir = await scratch.dir;
+    const frames: HighlightFrame[] = [];
+    for (const [i, spot] of spots.entries()) {
+      signal?.throwIfAborted();
+      try {
+        const path = join(dir, `c${index}-${i}.jpg`);
+        await Bun.write(
+          path,
+          await grabJpeg(frameSource, Math.min(spot.time, Math.max(0, input.duration - 0.5)), FRAME_WIDTH),
+        );
+        frames.push({ ...spot, path });
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        console.warn(`Highlight frame at ${spot.time.toFixed(1)} s skipped: ${(error as Error).message}`);
+      }
+    }
+    return frames;
+  };
 
   const answers: HighlightCandidate[][] = chunks.map(() => []);
   let next = 0;
@@ -971,25 +1223,25 @@ async function llmHighlights(
       signal?.throwIfAborted();
       const index = next++;
       if (index >= chunks.length) return;
-      const raw = await chatJson(
-        "highlights",
-        [
-          LLM_SYSTEM,
-          {
-            role: "user",
-            content: llmPrompt(
-              input.title,
-              input.transcript,
-              input.options,
-              chunks[index]!,
-              targets?.[index] ?? null,
-              guidance,
-              !!input.events,
-            ),
-          },
-        ],
-        signal,
+      const prompt = llmPrompt(
+        input.title,
+        input.transcript,
+        input.options,
+        chunks[index]!,
+        targets?.[index] ?? null,
+        guidance,
+        !!input.events,
+        marks,
       );
+      const frames = await grabFrames(index);
+      let raw: unknown;
+      try {
+        raw = await chatJson("highlights", highlightMessages(prompt, frames, withHours), signal);
+      } catch (error) {
+        if (!(error instanceof LlmImagesUnsupportedError) || frames.length === 0) throw error;
+        imagesRefused = true;
+        raw = await chatJson("highlights", highlightMessages(prompt, [], withHours), signal);
+      }
       answers[index] = parseLlmClips(raw, {
         duration: input.duration,
         options: input.options,
@@ -999,7 +1251,11 @@ async function llmHighlights(
       onProgress((done / chunks.length) * 0.9);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(LLM_CONCURRENCY, chunks.length) }, worker));
+  try {
+    await Promise.all(Array.from({ length: Math.min(LLM_CONCURRENCY, chunks.length) }, worker));
+  } finally {
+    if (scratch.dir) await rm(await scratch.dir, { recursive: true, force: true });
+  }
   signal?.throwIfAborted();
   const parsed = answers.flat();
   if (!parsed.length) {
@@ -1026,12 +1282,7 @@ async function llmHighlights(
     candidates = selectQuality(scored, autoClipCap(input.duration), AUTO_LLM_MIN_SCORE);
     if (!candidates.length) {
       onProgress(1);
-      return {
-        engine: "llm",
-        candidates,
-        warnings: ["No moment was good enough to post."],
-        requestedClips: null,
-      };
+      return { engine: "llm", candidates, warnings: ["No moment was good enough to post."], requestedClips: null };
     }
   } else {
     candidates = selectNonOverlapping(scored, Math.max(1, input.options.clipCount!));

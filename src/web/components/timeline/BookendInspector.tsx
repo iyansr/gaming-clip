@@ -2,7 +2,7 @@ import { Film, Replace, Trash2 } from "lucide-react";
 
 import type { Clip, ClipSettings } from "../../../shared/types";
 import { media } from "../../lib/api";
-import type { ClipEdit } from "../../lib/hooks";
+import { clipJobBusy, type ClipEdit } from "../../lib/hooks";
 import { useVideoPoster } from "../../lib/posters";
 import type { BookendSlot } from "../../lib/timeline";
 import { useLibrary } from "../LibraryDialog";
@@ -21,7 +21,8 @@ export function BookendInspector({ clip, slot, edit, onSelect }: Props) {
   const file = clip.settings[slot];
   const info = file ? byFile.get(file) : undefined;
   const poster = useVideoPoster(file);
-  const locked = clip.render.status === "queued" || clip.render.status === "rendering";
+  const jobBusy = clipJobBusy(clip);
+  const locked = clip.render.status === "queued" || clip.render.status === "rendering" || jobBusy !== null;
   const title = slot === "intro" ? "Intro" : "Outro";
   if (!file) return null;
 
@@ -99,6 +100,7 @@ export function BookendInspector({ clip, slot, edit, onSelect }: Props) {
           Rendered order: intro, teaser, clip, outro. On the timeline it sits {slot === "intro" ? "before" : "after"}{" "}
           the clip's {slot === "intro" ? "0 s" : "end"}; scrub into it to see it in the preview.
         </p>
+        {jobBusy && <p className="text-[11px] text-amber-300">{jobBusy}</p>}
       </fieldset>
     </Panel>
   );

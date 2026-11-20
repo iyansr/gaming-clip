@@ -22,6 +22,7 @@ import {
   cancelProject,
   cancelRenders,
   cancelReviews,
+  clipJobBlocker,
   enqueuePipeline,
   enqueuePost,
   enqueueRender,
@@ -255,6 +256,15 @@ function ensureThumbnail(project: Project): Promise<string> {
   })().finally(() => thumbnails.delete(project.id));
   thumbnails.set(project.id, job);
   return job;
+}
+
+/** Refuses an edit/removal that would race a review (which rewrites the clip) or an upload (which reads its file). */
+async function requireClipEditable(projectId: string, clipId: string): Promise<void> {
+  const project = await getProject(projectId);
+  const clip = project.clips.find((candidate) => candidate.id === clipId);
+  if (!clip) throw new NotFoundError(`Clip not found: ${clipId}`);
+  const blocker = clipJobBlocker(projectId, clip);
+  if (blocker) throw new ConflictError(blocker);
 }
 
 function requireDownloaded(project: Project): SourceMeta {
@@ -685,10 +695,17 @@ export async function startServer(port: number = PORT): Promise<Bun.Server<undef
 
       "/api/projects/:id/clips/:clipId": {
         PATCH: (req) =>
-          api(req, async () =>
-            Response.json(await patchClip(req.params.id, req.params.clipId, parseClipPatch(await readBody(req)))),
-          ),
-        DELETE: (req) => api(req, async () => Response.json(await removeClip(req.params.id, req.params.clipId))),
+          api(req, async () => {
+            await requireClipEditable(req.params.id, req.params.clipId);
+            return Response.json(
+              await patchClip(req.params.id, req.params.clipId, parseClipPatch(await readBody(req))),
+            );
+          }),
+        DELETE: (req) =>
+          api(req, async () => {
+            await requireClipEditable(req.params.id, req.params.clipId);
+            return Response.json(await removeClip(req.params.id, req.params.clipId));
+          }),
       },
 
       "/api/projects/:id/clips/:clipId/autoedit": {

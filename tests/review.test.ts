@@ -3,10 +3,15 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { createCanvas, loadImage } from "@napi-rs/canvas";
+
 import { BIN } from "../src/core/config";
-import { makeContactSheets, sampleTimes } from "../src/core/contactsheet";
+import { labelTiles, makeContactSheets, sampleTimes } from "../src/core/contactsheet";
 import { run } from "../src/core/exec";
 import {
+  captionLines,
+  contradictsCaptions,
+  formatCaptionLines,
   formatMetrics,
   formatSpoken,
   MAX_REVIEW_ROUNDS,
@@ -21,6 +26,7 @@ import {
   spokenWords,
 } from "../src/core/review";
 import { createProject, getProject, updateProject, ValidationError } from "../src/core/store";
+import { buildTimeMap } from "../src/shared/timemap";
 import { EMPTY_TIMELINE } from "../src/shared/types";
 import type { Clip, ClipQa, ClipReview, Project, ReviewFault } from "../src/shared/types";
 
@@ -68,6 +74,7 @@ const ART: ReviewArtefacts = {
   sheets: [{ path: "/tmp/sheet-1.jpg", columns: 3, rows: 4, times: [1, 2, 3] }],
   faultFrames: [],
   transcript: "[0.0-1.0 s] hello",
+  captions: [{ start: 0.5, end: 2, text: "HELLO THERE" }],
   metrics: "Duration: 20.0 s",
   cleanup: async () => {},
 };
@@ -381,19 +388,223 @@ describe("runReview", () => {
     expect((failed as Error).message).toContain("network down");
     expect(log.saved).toEqual([]);
   });
+
+  test("a fault about something no lever fixes and a caption claim the cue list contradicts never reach the planner; a fixable one does", async () => {
+    const fixable = "Cut the dead gap before the reaction.";
+    const missing = 'The caption "HELLO THERE" is missing at 1.0 s.';
+    const { deps, log } = setup({
+      critic: (critic, round) => {
+        if (round > 0) return { verdict: "ok", faults: [] };
+        if (critic === "story") return { verdict: "faults", faults: [{ time: 2, detail: fixable }] };
+        if (critic === "captions")
+          return { verdict: "faults", faults: [{ time: 1, seen: "picture 1 at 1.0 s", detail: missing }] };
+        return { verdict: "ok", faults: [], unfixable: [{ time: 5, detail: "Grey overlay over the game." }] };
+      },
+      judge: (round) =>
+        round === 1
+          ? {
+              pass: false,
+              faults: [
+                { critic: "story", time: 2, detail: fixable },
+                { critic: "captions", time: 1, detail: missing },
+              ],
+            }
+          : { pass: true, faults: [] },
+    });
+    await runReview(deps, "proj000001", CLIP_ID);
+    // The planner heard the fixable fault only.
+    expect(log.planCalls[1]!.faults).toEqual([{ critic: "story", time: 2, detail: fixable }]);
+    // The judge never saw the contradicted claim: the captions critic counted as ok.
+    const judgeCall = log.chats.find((chat) => chat.system.includes("judge of a review"))!;
+    expect(judgeCall.user as string).toContain("captions critic: ok.");
+    expect(judgeCall.user as string).not.toContain("is missing at");
+    expect(log.saved[0]).toMatchObject({ status: "passed", rounds: 2 });
+  });
+
+  test("unfixable notes are stored with the review, do not block a pass and are not sent to the planner", async () => {
+    const { deps, log } = setup(
+      {
+        critic: (critic) =>
+          critic === "technical"
+            ? { verdict: "ok", faults: [], unfixable: [{ time: 5, detail: "Grey overlay over the game." }] }
+            : { verdict: "ok", faults: [] },
+      },
+      {},
+      withBeats(),
+    );
+    await runReview(deps, "proj000001", CLIP_ID);
+    expect(log.planCalls).toEqual([]);
+    expect(log.saved[0]).toMatchObject({
+      status: "passed",
+      faults: [],
+      unfixable: [{ critic: "technical", time: 5, detail: "Grey overlay over the game." }],
+    });
+  });
+
+  test("a judge fault that a caption in the list contradicts is dropped; nothing left means a pass", async () => {
+    const { deps, log } = setup(
+      {
+        judge: () => ({
+          pass: false,
+          faults: [{ critic: "captions", time: 1, detail: "No caption at 1.0 s." }],
+        }),
+      },
+      {},
+      withBeats(),
+    );
+    await runReview(deps, "proj000001", CLIP_ID);
+    expect(log.planCalls).toEqual([]);
+    expect(log.saved[0]).toMatchObject({ status: "passed", faults: [] });
+  });
+
+  test("critics and the judge are told what the planner can and cannot change; the captions critic gets the drawn captions", async () => {
+    const { deps, log } = setup({}, {}, withBeats());
+    await runReview(deps, "proj000001", CLIP_ID);
+    for (const chat of log.chats) {
+      expect(chat.system).toContain("cold_grade");
+      expect(chat.system).toContain("It cannot change: caption wording");
+    }
+    const captions = log.chats.find((chat) => chat.system.includes("CAPTIONS"))!;
+    const text = (captions.user as { type: string; text?: string }[]).find((part) => part.type === "text")!.text!;
+    expect(text).toContain("Captions drawn (exact; output seconds):\n[0.5-2.0 s] HELLO THERE");
+    expect(captions.system).toContain('"unfixable"');
+  });
+
+  test("a hand-edited timeline is reviewed as it is: no plan, no fix round, and the result says so", async () => {
+    const project = makeProject({
+      timeline: {
+        items: [{ id: "i1", kind: "flash", start: 12, end: 12.2 }],
+        teaser: null,
+      } as unknown as Clip["timeline"],
+      render: { status: "done", progress: 1, file: "c.mp4", renderedAt: "existing" },
+    });
+    const { deps, log } = setup({ judge: () => faultsAnswer(2) }, {}, project);
+    await runReview(deps, "proj000001", CLIP_ID);
+    expect(log.planCalls).toEqual([]);
+    expect(log.renders).toBe(0);
+    const review = log.saved[0]!;
+    expect(review).toMatchObject({ status: "needs-review", rounds: 1, modelCalls: 4 });
+    expect(review.faults).toHaveLength(2);
+    expect(review.unfixable?.[0]).toMatchObject({ critic: "qa", time: null });
+    expect(review.unfixable?.[0]?.detail).toContain("hand-edited");
+
+    // A teaser alone counts as a hand edit too.
+    const teaser = setup({}, {}, makeProject({ timeline: { items: [], teaser: { start: 12, end: 14 } } }));
+    await runReview(teaser.deps, "proj000001", CLIP_ID);
+    expect(teaser.log.planCalls).toEqual([]);
+  });
 });
 
 describe("answers", () => {
   test("critic answers are parsed strictly", () => {
-    expect(parseCriticAnswer({ verdict: "ok", faults: [] }, "story", 20)).toEqual({ verdict: "ok", faults: [] });
+    expect(parseCriticAnswer({ verdict: "ok", faults: [] }, "story", 20)).toEqual({
+      verdict: "ok",
+      faults: [],
+      unfixable: [],
+    });
     expect(parseCriticAnswer({ verdict: "unknown" }, "story", 20)).toEqual({
       verdict: "unknown",
       faults: [],
+      unfixable: [],
     });
-    expect(parseCriticAnswer({ verdict: "faults", faults: [{ time: 99, detail: " late " }] }, "captions", 20)).toEqual({
+    expect(
+      parseCriticAnswer(
+        { verdict: "faults", faults: [{ time: 99, seen: "picture 1 at 19 s", detail: " late " }] },
+        "captions",
+        20,
+      ),
+    ).toEqual({
       verdict: "faults",
       faults: [{ critic: "captions", time: 20, detail: "late" }],
+      unfixable: [],
     });
+  });
+
+  test("unfixable notes are parsed leniently; a captions fault without a cited picture is discarded", () => {
+    expect(
+      parseCriticAnswer(
+        {
+          verdict: "ok",
+          faults: [],
+          unfixable: [{ time: 3, detail: " grey overlay " }, { time: "x", detail: "no time" }, { detail: "" }, "junk"],
+        },
+        "technical",
+        20,
+      ).unfixable,
+    ).toEqual([
+      { critic: "technical", time: 3, detail: "grey overlay" },
+      { critic: "technical", time: null, detail: "no time" },
+    ]);
+    expect(parseCriticAnswer({ verdict: "faults", faults: [{ time: 1, detail: "x" }] }, "captions", 20)).toEqual({
+      verdict: "ok",
+      faults: [],
+      unfixable: [],
+    });
+    // Other critics are not held to it.
+    expect(parseCriticAnswer({ verdict: "faults", faults: [{ time: 1, detail: "x" }] }, "story", 20).verdict).toBe(
+      "faults",
+    );
+  });
+
+  test("a caption claim is contradicted by the cue list, not by guesswork", () => {
+    const lines = [
+      { start: 0.05, end: 1.4, text: "WHAT THE FUCK?" },
+      { start: 6, end: 7, text: "OKAY" },
+    ];
+    const claim = (time: number | null, detail: string): ReviewFault => ({ critic: "captions", time, detail });
+    // The real run: "missing at 0.0-1.0 s" while the caption is drawn from 0.05 s.
+    expect(contradictsCaptions(claim(0, 'The caption "WHAT THE FUCK?" is missing at 0.0-1.0 s.'), lines)).toBe(true);
+    expect(contradictsCaptions(claim(0.6, "Captions are not shown here."), lines)).toBe(true);
+    expect(contradictsCaptions(claim(null, 'Burn in the phrase "what the fuck" at the start.'), lines)).toBe(true);
+    // No caption covers 4 s and the phrase is not near it.
+    expect(contradictsCaptions(claim(4, "The caption is missing at 4.0 s."), lines)).toBe(false);
+    expect(contradictsCaptions(claim(4, 'The caption "OKAY" is missing at 4.0 s.'), lines)).toBe(false);
+    // Not a "missing" claim, and not a captions critic: left to the judge.
+    expect(contradictsCaptions(claim(0.6, "The caption covers the facecam."), lines)).toBe(false);
+    expect(contradictsCaptions({ critic: "story", time: 0.6, detail: "Caption is missing." }, lines)).toBe(false);
+    // Captions off: nothing is drawn, nothing to fault.
+    expect(contradictsCaptions(claim(4, "The caption is too small."), null)).toBe(true);
+  });
+
+  test("the caption list follows the render's cues and time map", () => {
+    const clip = {
+      start: 10,
+      end: 20,
+      timeline: { items: [], teaser: null },
+      settings: { subtitles: true, captionStyle: "pop" },
+    };
+    const words = [
+      { text: "hello", start: 10.5, end: 10.9 },
+      { text: "there", start: 11, end: 11.4 },
+      { text: "later", start: 15, end: 15.4 },
+    ];
+    const map = buildTimeMap(clip);
+    const lines = captionLines(clip, words, map)!;
+    expect(lines.map((line) => line.text)).toEqual(["HELLO THERE", "LATER"]);
+    expect(lines[0]!.start).toBeCloseTo(0.5, 2);
+    expect(lines[1]!.start).toBeCloseTo(5, 2);
+    expect(formatCaptionLines(lines)).toContain("HELLO THERE");
+    // Reordered beats move the caption with its sound.
+    const reordered = {
+      ...clip,
+      timeline: {
+        items: [],
+        teaser: null,
+        beats: [
+          { id: "a", start: 15, end: 16, role: "payoff", feeling: "shock", treatment: "none" },
+          { id: "b", start: 10, end: 12, role: "setup", feeling: "calm", treatment: "none" },
+        ],
+      },
+    } as unknown as typeof clip;
+    const moved = captionLines(reordered, words, buildTimeMap(reordered))!;
+    expect(moved.map((line) => line.text)).toEqual(["LATER", "HELLO THERE"]);
+    expect(moved[1]!.start).toBeCloseTo(1.5, 2);
+    expect(captionLines({ ...clip, settings: { subtitles: false, captionStyle: "pop" } }, words, map)).toBeNull();
+    expect(formatCaptionLines(null)).toContain("switched off");
+    expect(formatCaptionLines([])).toBe("(no caption is drawn)");
+  });
+
+  test("malformed critic answers are rejected", () => {
     for (const bad of [
       null,
       [],
@@ -591,6 +802,72 @@ describe("contact sheets", () => {
     for (const frame of result.faultFrames) {
       const bytes = new Uint8Array(await Bun.file(frame.path).arrayBuffer());
       expect([bytes[0], bytes[1]]).toEqual([0xff, 0xd8]);
+    }
+  });
+
+  test("a last sheet with one tile close to the end of a limited-range video is written", async () => {
+    // ffmpeg 9 refuses to encode such a sheet as JPEG unless it is converted ("Non full-range YUV is non-standard").
+    const long = join(dir, "long-tv.mp4");
+    await run(BIN.ffmpeg, [
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=s=160x284:r=30:d=26",
+      "-vf",
+      "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+      "-color_range",
+      "tv",
+      "-colorspace",
+      "bt709",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-x264-params",
+      "range=tv:colormatrix=bt709",
+      long,
+    ]);
+    // 25 tiles of a 26 s video: the 25th is at 25.48 s, half a second before the end.
+    const result = await makeContactSheets(long, { outDir: dir, tileWidth: 80, frames: 25 });
+    expect(result.sheets.map((sheet) => sheet.times.length)).toEqual([12, 12, 1]);
+    for (const sheet of result.sheets) {
+      const bytes = new Uint8Array(await Bun.file(sheet.path).arrayBuffer());
+      expect([bytes[0], bytes[1]]).toEqual([0xff, 0xd8]);
+    }
+  });
+});
+
+describe("contact sheet labels", () => {
+  test("each tile gets its output second in the top-left corner; the other tiles stay untouched", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "gclip-label-"));
+    try {
+      const path = join(dir, "sheet.jpg");
+      const canvas = createCanvas(3 * 80 + 2 * 2, 4 * 142 + 3 * 2);
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#808080";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await Bun.write(path, await canvas.encode("jpeg", 95));
+      await labelTiles(path, [1.5, 2.5], 3, 4);
+
+      const image = await loadImage(path);
+      const read = createCanvas(image.width, image.height).getContext("2d");
+      read.drawImage(image, 0, 0);
+      const luma = (x: number, y: number) => read.getImageData(x, y, 1, 1).data[0]!;
+      // Label background of tile 0 and tile 1; tile 2 and the first tile of row 2 are plain grey.
+      expect(luma(1, 1)).toBeLessThan(60);
+      expect(luma(82 + 1, 1)).toBeLessThan(60);
+      expect(luma(164 + 1, 1)).toBeGreaterThan(110);
+      expect(luma(1, 144 + 1)).toBeGreaterThan(110);
+      // The text is white somewhere inside the first label.
+      let brightest = 0;
+      for (let x = 0; x < 40; x++) for (let y = 0; y < 20; y++) brightest = Math.max(brightest, luma(x, y));
+      expect(brightest).toBeGreaterThan(200);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

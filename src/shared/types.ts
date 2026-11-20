@@ -36,6 +36,11 @@ export interface Transcript {
     /** Anonymous speakers found. */
     count: number;
   };
+  /**
+   * Non-speech sounds heard in the audio (Advanced mode), e.g. "laughter", "screaming", "applause". Lowercase label
+   * without brackets. Absent when not detected.
+   */
+  audioEvents?: { start: number; end: number; label: string }[];
 }
 
 /** RMS loudness of the audio track, one value per `step` seconds, in dBFS (<= 0, silence ~ -90). */
@@ -462,6 +467,8 @@ export interface ClipReview {
   modelCalls: number;
   /** Faults of the last round; empty when passed. */
   faults: ReviewFault[];
+  /** Faults critics found that no edit lever can fix (informational; never sent to the planner, never block a pass). */
+  unfixable?: ReviewFault[];
   reviewedAt: string;
   /** Render the verdict is about (ClipRender.renderedAt). */
   renderedAt: string;

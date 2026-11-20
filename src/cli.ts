@@ -73,6 +73,7 @@ import {
   type LoudnessEnvelope,
   type PostPlatform,
   type Project,
+  type ReviewFault,
   type StageId,
   type TimelineItem,
   type Transcript,
@@ -555,13 +556,21 @@ function latestPost(clip: Clip, platform: PostPlatform): ClipPost | undefined {
   return (clip.posts ?? []).filter((post) => post.platform === platform).at(-1);
 }
 
+function printReviewFault(fault: ReviewFault): void {
+  const time = fault.time === null ? "" : ` ${formatClock(fault.time)}`;
+  console.log(`    - [${fault.critic}]${time} ${fault.detail}`);
+}
+
 function printReview(clip: Clip, review: ClipReview): void {
   console.log(
     `  review ${clip.id}: ${review.status} after ${review.rounds} round(s), ${review.modelCalls} model call(s)`,
   );
-  for (const fault of review.faults) {
-    const time = fault.time === null ? "" : ` ${formatClock(fault.time)}`;
-    console.log(`    - [${fault.critic}]${time} ${fault.detail}`);
+  for (const fault of review.faults) printReviewFault(fault);
+  const notes = review.unfixable ?? [];
+  if (notes.length > 0) {
+    // Informational only: no edit lever can fix these, so they were never sent back to the planner.
+    console.log("  notes (not fixable by the edit):");
+    for (const note of notes) printReviewFault(note);
   }
 }
 

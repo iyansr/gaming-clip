@@ -16,7 +16,7 @@ import {
   type ZoomEase,
 } from "../../../shared/types";
 import { clamp, cn } from "../../lib/format";
-import type { ClipEdit } from "../../lib/hooks";
+import { clipJobBusy, type ClipEdit } from "../../lib/hooks";
 import type { Player } from "../../lib/player";
 import {
   BLOCK_CLASS,
@@ -93,7 +93,8 @@ function ItemInspector({ project, clip, player, edit, selected, onSelect }: Item
   );
   const eases = EASES.filter((o) => advanced || o.value !== "slow" || (item?.kind === "zoom" && item.ease === "slow"));
   const isTeaser = selected === TEASER_ID && teaser !== null;
-  const locked = clip.render.status === "queued" || clip.render.status === "rendering";
+  const jobBusy = clipJobBusy(clip);
+  const locked = clip.render.status === "queued" || clip.render.status === "rendering" || jobBusy !== null;
 
   const layout = useMemo(
     () =>

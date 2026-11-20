@@ -343,3 +343,14 @@ export function useAccounts(enabled: boolean) {
 
   return { data, error, refresh, apply: setData };
 }
+
+/**
+ * Why the clip cannot be edited, planned, rendered, reviewed or posted right now because an Advanced job holds it (a
+ * review that is queued or running, or an upload in progress), or null. The server refuses these too (409).
+ */
+export function clipJobBusy(clip: Clip): string | null {
+  const status = clip.reviewJob?.status;
+  if (status === "queued" || status === "running") return "Review running...";
+  if ((clip.posts ?? []).some((post) => post.status === "uploading")) return "Upload running...";
+  return null;
+}

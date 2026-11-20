@@ -12,7 +12,7 @@ import type {
   ZoomEase,
 } from "../../../shared/types";
 import { clamp, cn } from "../../lib/format";
-import type { ClipEdit } from "../../lib/hooks";
+import { clipJobBusy, type ClipEdit } from "../../lib/hooks";
 import {
   BLOCK_CLASS,
   blockKind,
@@ -73,7 +73,8 @@ export function MultiInspector({ clip, edit, selected, onSelect }: Props) {
   const eases = EASES.filter(
     (o) => advanced || o.value !== "slow" || members.some((m) => m.kind === "zoom" && m.ease === "slow"),
   );
-  const locked = clip.render.status === "queued" || clip.render.status === "rendering";
+  const jobBusy = clipJobBusy(clip);
+  const locked = clip.render.status === "queued" || clip.render.status === "rendering" || jobBusy !== null;
   if (members.length < 2) return null;
 
   const counts = new Map<BlockKind, number>();

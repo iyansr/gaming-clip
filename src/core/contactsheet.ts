@@ -5,10 +5,13 @@
  */
 import { join } from "node:path";
 
+import { createCanvas, loadImage } from "@napi-rs/canvas";
+
 import { BIN } from "./config";
 import { run } from "./exec";
 import { grabJpeg } from "./frames";
 import { probeMedia } from "./fx";
+import { registerFonts } from "./render";
 
 export interface ContactSheetOptions {
   /** Directory the JPEGs are written to; must exist. */
@@ -73,6 +76,37 @@ function faultTimes(times: number[], duration: number): number[] {
   return kept.slice(0, MAX_FAULT_FRAMES);
 }
 
+/** Pixels between tiles of a sheet (ffmpeg `tile` padding). */
+const TILE_PADDING = 2;
+
+/**
+ * Writes the output second of every tile (`4.5s`) in its top-left corner, so a critic can cite the time it saw.
+ * The tile size comes from the picture itself: a short last sheet keeps the full grid size.
+ */
+export async function labelTiles(path: string, times: number[], columns: number, rows: number): Promise<void> {
+  registerFonts();
+  const image = await loadImage(path);
+  const canvas = createCanvas(image.width, image.height);
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(image, 0, 0);
+  const tileWidth = (image.width - (columns - 1) * TILE_PADDING) / columns;
+  const tileHeight = (image.height - (rows - 1) * TILE_PADDING) / rows;
+  const fontSize = Math.max(10, Math.round(tileWidth / 7));
+  const pad = Math.round(fontSize * 0.3);
+  ctx.font = `600 ${fontSize}px "Poppins SemiBold"`;
+  ctx.textBaseline = "top";
+  times.forEach((time, i) => {
+    const x = (i % columns) * (tileWidth + TILE_PADDING);
+    const y = Math.floor(i / columns) * (tileHeight + TILE_PADDING);
+    const label = `${time.toFixed(1)}s`;
+    ctx.fillStyle = "rgba(0, 0, 0, 0.8)";
+    ctx.fillRect(x, y, ctx.measureText(label).width + pad * 2, fontSize + pad * 2);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(label, x + pad, y + pad);
+  });
+  await Bun.write(path, await canvas.encode("jpeg", 88));
+}
+
 async function makeSheet(
   videoPath: string,
   times: number[],
@@ -83,11 +117,13 @@ async function makeSheet(
 ): Promise<ContactSheet> {
   const path = join(opts.outDir, `sheet-${index + 1}.jpg`);
   // Seek to the first tile, then take one frame per `step` seconds. `tile` waits for the grid to fill, or for the
-  // end of the stream when the last sheet is short, and writes one picture.
+  // end of the stream when the last sheet is short, and writes one picture. `eof_action=pass` keeps a last tile that
+  // starts closer to the end than half a step: by default `fps` drops it, `tile` is then flushed without a frame, and
+  // ffmpeg 9 fails with "Non full-range YUV is non-standard ... Could not open encoder" on a limited-range video.
   const filter = [
-    `fps=1/${step.toFixed(6)}`,
+    `fps=1/${step.toFixed(6)}:eof_action=pass`,
     `scale=${opts.tileWidth}:-2`,
-    `tile=${opts.columns}x${opts.rows}:padding=2:color=black`,
+    `tile=${opts.columns}x${opts.rows}:padding=${TILE_PADDING}:color=black`,
   ].join(",");
   await run(
     BIN.ffmpeg,
@@ -112,6 +148,7 @@ async function makeSheet(
     ],
     { signal },
   );
+  await labelTiles(path, times, opts.columns, opts.rows);
   return { path, columns: opts.columns, rows: opts.rows, times };
 }
 

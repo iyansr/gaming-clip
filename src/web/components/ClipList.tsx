@@ -1,8 +1,18 @@
 import { AlertCircle, CheckCircle2, Captions, Clapperboard, FolderOpen, ImageIcon, Loader2, Plus } from "lucide-react";
 
-import type { Clip, ClipPost, ClipQa, ClipReview, ClipSource, PostPlatform, Project } from "../../shared/types";
+import type {
+  Clip,
+  ClipPost,
+  ClipQa,
+  ClipReview,
+  ClipSource,
+  PostPlatform,
+  Project,
+  ReviewFault,
+} from "../../shared/types";
 import { PLATFORM_LABELS } from "../lib/api";
 import { cn, FILE_MANAGER, fmtTime } from "../lib/format";
+import { clipJobBusy } from "../lib/hooks";
 import { Badge, Button, Empty, ProgressBar } from "./ui";
 
 export type ClipSort = "time" | "score";
@@ -163,7 +173,8 @@ function ClipCard({
   onReveal: () => void;
 }) {
   const r = clip.render;
-  const busy = r.status === "queued" || r.status === "rendering";
+  const jobBusy = clipJobBusy(clip);
+  const busy = r.status === "queued" || r.status === "rendering" || jobBusy !== null;
   return (
     <li
       className={cn(
@@ -252,7 +263,10 @@ function ClipCard({
           variant="secondary"
           onClick={onRender ?? undefined}
           disabled={!onRender || busy}
-          title={r.status === "done" ? "Render this clip again with its current settings" : "Render only this clip"}
+          title={
+            jobBusy ??
+            (r.status === "done" ? "Render this clip again with its current settings" : "Render only this clip")
+          }
         >
           <Clapperboard className="size-3.5" aria-hidden /> {r.status === "done" ? "Re-render" : "Render"}
         </Button>
@@ -288,23 +302,31 @@ function QaBadge({ qa }: { qa: ClipQa }) {
 }
 
 /** Verdict of the Advanced review loop, with the rounds and model calls it cost (cost stays visible). */
+const faultLine = (fault: ReviewFault) =>
+  `${fault.critic}${fault.time === null ? "" : ` @ ${fault.time.toFixed(1)} s`}: ${fault.detail}`;
+
 function ReviewBadge({ review }: { review: ClipReview }) {
+  const notes = (review.unfixable ?? []).map(faultLine);
+  // Notes no edit can fix never block a pass; they are listed apart from the faults.
+  const noteTitle = notes.length > 0 ? ["", "Notes (not fixable by the edit):", ...notes] : [];
+  const noteText = notes.length > 0 ? ` Notes (not fixable by the edit): ${notes.join("; ")}` : "";
   const cost = `${review.rounds} ${review.rounds === 1 ? "round" : "rounds"}, ${review.modelCalls} model ${review.modelCalls === 1 ? "call" : "calls"}`;
   if (review.status === "passed") {
     return (
-      <Badge tone="good" title={`Review passed: ${cost}`}>
-        Reviewed ✓<span className="sr-only">: {cost}</span>
+      <Badge tone="good" title={[`Review passed: ${cost}`, ...noteTitle].join("\n")}>
+        Reviewed ✓
+        <span className="sr-only">
+          : {cost}.{noteText}
+        </span>
       </Badge>
     );
   }
-  const lines = review.faults.map(
-    (fault) => `${fault.critic}${fault.time === null ? "" : ` @ ${fault.time.toFixed(1)} s`}: ${fault.detail}`,
-  );
+  const lines = review.faults.map(faultLine);
   return (
-    <Badge tone="warn" title={[`Needs review (${cost})`, ...lines].join("\n")}>
+    <Badge tone="warn" title={[`Needs review (${cost})`, ...lines, ...noteTitle].join("\n")}>
       Needs review
       <span className="sr-only">
-        : {cost}. {lines.join("; ")}
+        : {cost}. {lines.join("; ")}.{noteText}
       </span>
     </Badge>
   );

@@ -1,7 +1,7 @@
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { PostPlatform, Project, ProjectOptions, StageId } from "../shared/types";
+import type { Clip, PostPlatform, Project, ProjectOptions, StageId } from "../shared/types";
 import { accountStatus } from "./accounts";
 import { projectPaths } from "./config";
 import { removeOutputs, renderProjectClip, resetStages, runPipeline, type PipelineOptions } from "./pipeline";
@@ -149,8 +149,34 @@ export async function enqueuePipeline(
 }
 
 /**
+ * Why editing or removing the clip must wait, or null. A review plans and renders over the clip (it rewrites the
+ * timeline and replaces the render file), and an upload reads the file: changing either underneath them breaks
+ * both. Persisted markers cover another process, the sets cover jobs of this one.
+ */
+export function clipJobBlocker(projectId: string, clip: Clip): string | null {
+  if (clip.reviewJob?.status === "queued" || clip.reviewJob?.status === "running") {
+    return `A review is queued or running for clip ${clip.id}: wait for it to finish`;
+  }
+  const uploadJob = [...running, ...queue].some(
+    (job) => job.kind === "post" && job.projectId === projectId && job.clipId === clip.id,
+  );
+  if (uploadJob || (clip.posts ?? []).some((post) => post.status === "uploading")) {
+    return `An upload is running for clip ${clip.id}: wait for it to finish`;
+  }
+  const prefix = `${projectId}:${clip.id}:`;
+  if ([...reservedPosts].some((key) => key.startsWith(prefix))) {
+    return `An upload is starting for clip ${clip.id}: try again in a moment`;
+  }
+  if (reservedReviews.has(`${projectId}:${clip.id}`)) {
+    return `A review is starting for clip ${clip.id}: try again in a moment`;
+  }
+  return null;
+}
+
+/**
  * Marks the clips queued right away and adds one queue entry per clip. Clips that are already queued/rendering are
  * skipped: the check and the mark are one atomic project update, so a double request never queues a clip twice.
+ * A clip a review or an upload is working on is refused: the new render would delete the file they read.
  */
 export async function enqueueRender(projectId: string, clipIds: string[]): Promise<Project> {
   const queued: string[] = [];
@@ -163,6 +189,8 @@ export async function enqueueRender(projectId: string, clipIds: string[]): Promi
       for (const clipId of new Set(clipIds)) {
         const clip = p.clips.find((candidate) => candidate.id === clipId);
         if (!clip) throw new NotFoundError(`Clip not found: ${clipId}`);
+        const blocker = clipJobBlocker(projectId, clip);
+        if (blocker) throw new ConflictError(blocker);
         if (clip.render.status === "queued" || clip.render.status === "rendering") continue;
         replaced.push(clip.render.file);
         clip.render = { status: "queued", progress: 0 };
@@ -214,6 +242,10 @@ export async function enqueueReview(projectId: string, clipId: string): Promise<
     project = await updateProject(projectId, (draft) => {
       const clip = draft.clips.find((candidate) => candidate.id === clipId);
       if (!clip) throw new NotFoundError(`Clip not found: ${clipId}`);
+      // The review plans and renders too; a queued render would replace what it works on.
+      if (clip.render.status === "queued" || clip.render.status === "rendering") {
+        throw new ConflictError(`Clip ${clipId} is rendering: wait for the render to finish before reviewing`);
+      }
       clip.reviewJob = { status: "queued" };
     });
   } catch (error) {

@@ -22,7 +22,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { CAPTION_FONTS } from "../shared/captions";
-import { BEAT_LIMITS, MUSIC_ITEM_MAX } from "../shared/effects";
+import { BEAT_LIMITS, ITEM_LIMITS, MUSIC_ITEM_MAX } from "../shared/effects";
+import { computeLayout } from "../shared/layout";
+import { buildTimeMap } from "../shared/timemap";
 import {
   BEAT_FEELINGS,
   BEAT_ROLES,
@@ -30,6 +32,7 @@ import {
   MUSIC_MOODS,
   OUTPUT_SIZE,
   type Beat,
+  type Clip,
   type LibraryItem,
   type MusicMood,
   type Project,
@@ -41,8 +44,11 @@ import {
   type Word,
 } from "../shared/types";
 import { impactLabel, loadOrAnalyzeEvents } from "./analyze";
-import { projectPaths } from "./config";
+import { audioEventsOf, type AudioEvent } from "./audiotags";
+import { BIN, projectPaths } from "./config";
+import { run } from "./exec";
 import { grabJpeg } from "./frames";
+import { audioTagLabel } from "./highlights";
 import { listLibrary } from "./library";
 import {
   chatJson,
@@ -69,7 +75,24 @@ const LINE_WORDS = 14;
 const QUIET_LINE_SECONDS = 1.5;
 const BANNER_MAX_CHARS = 40;
 const BANNER_SIZE = 110;
-const BANNER_Y = 420;
+/**
+ * Where the banner may go: the largest free vertical band of the output frame once the caption block (CAPTION_HALF
+ * centred on `captionY`) and the facecam panel are taken out, with BANNER_MARGIN px kept clear. When no band is tall
+ * enough, the row farther from the captions out of BANNER_Y_TOP and BANNER_Y_LOW.
+ */
+const CAPTION_HALF = 230;
+const BANNER_MARGIN = 40;
+const BANNER_Y_TOP = 420;
+const BANNER_Y_LOW = 1500;
+const DEFAULT_CAPTION_Y = 0.7;
+/**
+ * A beat edge that cuts a sentence (inside a word, or between two words of one sentence) moves to the nearest speech
+ * gap within SNAP_RADIUS seconds. A gap is a pause of at least SNAP_PAUSE seconds, a sentence end or a change of
+ * speaker; the edge sits SNAP_PAD seconds from the word it keeps.
+ */
+const SNAP_RADIUS = 0.6;
+const SNAP_PAUSE = 0.25;
+const SNAP_PAD = 0.12;
 const BANNER_STROKE = 12;
 const BANNER_SECONDS = 2.2;
 const MUSIC_VOLUME = 0.55;
@@ -114,6 +137,13 @@ export class PlanFormatError extends Error {
 // Input
 // ---------------------------------------------------------------------------------------------
 
+/** A stretch of the source where the picture is frozen, black or very dark: a beat should not end (or start) inside it. */
+export interface AvoidRange {
+  start: number;
+  end: number;
+  kind: "frozen" | "black" | "dark";
+}
+
 export interface PlanInput {
   /** Clip range in source seconds. */
   start: number;
@@ -133,6 +163,10 @@ export interface PlanInput {
   previous: Beat[];
   /** The creator's standing rules (`advRules`); empty = none. */
   rules: string;
+  /** Non-speech sounds (laughter, screaming; `audioEventsOf`), only with the Advanced events feature on; absent = none shown. */
+  audioEvents?: AudioEvent[];
+  /** Source ranges whose picture is frozen or black (events.frozen, QA black faults of the review); absent = none known. */
+  avoid?: AvoidRange[];
 }
 
 /** A model-picked beat with the extras the compiler needs and the stored beat has no field for. */
@@ -151,9 +185,12 @@ export interface PlanAnswer {
 
 /**
  * Transcript lines of the clip with CLIP-RELATIVE times, e.g. `[1.2 -> 2.8] streamer: oh my god (IMPACT)`. Speaker
- * labels appear when the words carry them; impacts and quiet stretches outside speech get lines of their own.
+ * labels appear when the words carry them; impacts, quiet stretches and non-speech sounds (`laughter`) outside speech
+ * get lines of their own, and the ones inside a spoken line are noted on it.
  */
-export function transcriptLines(input: Pick<PlanInput, "start" | "end" | "words" | "events">): string {
+export function transcriptLines(
+  input: Pick<PlanInput, "start" | "end" | "words" | "events"> & Partial<Pick<PlanInput, "audioEvents">>,
+): string {
   const rel = (t: number) => (t - input.start).toFixed(1);
   const words = input.words
     .filter((word) => word.text.trim() !== "" && word.end > input.start && word.start < input.end)
@@ -167,7 +204,9 @@ export function transcriptLines(input: Pick<PlanInput, "start" | "end" | "words"
     const from = Math.max(group[0]!.start, input.start);
     const to = Math.min(group.at(-1)!.end, input.end);
     const who = labelled ? `${group[0]!.speaker ?? "unknown"}: ` : "";
-    const note = impactLabel(input.events, from, to);
+    const note = [impactLabel(input.events, from, to), audioTagLabel(input.audioEvents, from, to)]
+      .filter(Boolean)
+      .join(", ");
     spoken.push({ from, to });
     rows.push({
       at: from,
@@ -182,9 +221,9 @@ export function transcriptLines(input: Pick<PlanInput, "start" | "end" | "words"
     group.push(word);
   }
   flush();
-  const { events } = input;
+  const { events, audioEvents } = input;
+  const spokenAt = (from: number, to: number) => spoken.some((range) => range.from < to && range.to > from);
   if (events) {
-    const spokenAt = (from: number, to: number) => spoken.some((range) => range.from < to && range.to > from);
     for (const impact of events.impacts) {
       if (impact.time < input.start || impact.time > input.end || spokenAt(impact.time, impact.time)) continue;
       rows.push({ at: impact.time, line: `[${rel(impact.time)} -> ${rel(impact.time)}] (no speech, IMPACT)` });
@@ -195,8 +234,14 @@ export function transcriptLines(input: Pick<PlanInput, "start" | "end" | "words"
       if (to - from < QUIET_LINE_SECONDS || spokenAt(from, to)) continue;
       rows.push({ at: from, line: `[${rel(from)} -> ${rel(to)}] (quiet)` });
     }
-    rows.sort((a, b) => a.at - b.at);
   }
+  for (const sound of audioEvents ?? []) {
+    const from = Math.max(sound.start, input.start);
+    const to = Math.min(sound.end, input.end);
+    if (!audioTagLabel([{ ...sound, start: from, end: to }], from, to) || spokenAt(from, to)) continue;
+    rows.push({ at: from, line: `[${rel(from)} -> ${rel(to)}] (no speech, ${sound.label})` });
+  }
+  if (events || audioEvents?.length) rows.sort((a, b) => a.at - b.at);
   const text = rows.map((row) => row.line).join("\n");
   return text.length > MAX_TRANSCRIPT_CHARS ? `${text.slice(0, MAX_TRANSCRIPT_CHARS)}…` : text;
 }
@@ -260,9 +305,19 @@ export function planMessages(input: PlanInput, guidance: string, frames: PlanFra
           .join("\n")
       : "(none)",
     "",
-    `What is said in the clip (times in seconds from the start of the clip${input.events ? "; IMPACT marks a low-frequency thud on a sudden change of picture, quiet marks silence" : ""}${input.words.some((word) => word.speaker !== undefined) ? '; "streamer" is the person on the facecam, "other" is any other voice' : ""}):`,
+    `What is said in the clip (times in seconds from the start of the clip${input.events ? "; IMPACT marks a low-frequency thud on a sudden change of picture, quiet marks silence" : ""}${input.words.some((word) => word.speaker !== undefined) ? '; "streamer" is the person on the facecam, "other" is any other voice' : ""}${input.audioEvents?.length ? '; a sound name in parentheses, such as "laughter" or "screaming", is a non-speech sound heard there' : ""}):`,
     transcript || "(no speech in this clip)",
   ];
+  if (input.avoid?.length) {
+    head.push(
+      "",
+      "Stretches where the picture is frozen, black or very dark (clip seconds). Do not drop a moment only because it lies in one: the code moves a beat edge out of such a stretch. Prefer beats that do not end inside one, and end the short on the payoff or the streamer's face:",
+      ...input.avoid.map(
+        (range) =>
+          `- ${(range.start - input.start).toFixed(1)} -> ${(range.end - input.start).toFixed(1)}: ${range.kind}`,
+      ),
+    );
+  }
   if (input.faults.length > 0) {
     head.push("", "A review of the previous version of this short found these problems. Fix them in the new plan:");
     for (const fault of input.faults) {
@@ -323,12 +378,110 @@ function longestFree(range: { start: number; end: number }, taken: { start: numb
   return free.toSorted((a, b) => b.end - b.start - (a.end - a.start))[0] ?? null;
 }
 
+/** A gap between two words where a sentence can be cut cleanly; `from` is -Infinity before the first word. */
+interface SpeechGap {
+  from: number;
+  to: number;
+}
+
+/** Pauses, sentence ends and speaker changes between the words, plus the silence before the first and after the last. */
+export function speechGaps(words: Word[]): SpeechGap[] {
+  const spoken = words.filter((word) => word.text.trim() !== "").toSorted((a, b) => a.start - b.start);
+  if (spoken.length === 0) return [];
+  const gaps: SpeechGap[] = [{ from: -Infinity, to: spoken[0]!.start }];
+  for (let i = 1; i < spoken.length; i++) {
+    const prev = spoken[i - 1]!;
+    const next = spoken[i]!;
+    const gap = next.start - prev.end;
+    const sentenceEnd = /[.!?…]["')\]]*$/.test(prev.text.trim());
+    if (gap >= SNAP_PAUSE || sentenceEnd || (prev.speaker !== undefined && next.speaker !== prev.speaker)) {
+      gaps.push({ from: prev.end, to: Math.max(prev.end, next.start) });
+    }
+  }
+  gaps.push({ from: spoken.at(-1)!.end, to: Infinity });
+  return gaps;
+}
+
+/**
+ * The edge moved to the nearest clean speech gap within SNAP_RADIUS when it cuts a sentence; unchanged when it is
+ * already in a gap, when no gap is near, or when the move would leave [lo, hi]. A start edge sits just before the next
+ * word, an end edge just after the previous one.
+ */
+export function snapEdge(edge: number, kind: "start" | "end", gaps: SpeechGap[], lo: number, hi: number): number {
+  if (gaps.some((gap) => edge >= gap.from - 0.02 && edge <= gap.to + 0.02)) return edge;
+  let best = edge;
+  let bestDistance = SNAP_RADIUS + 1e-9;
+  for (const gap of gaps) {
+    const pad = Math.min(SNAP_PAD, (gap.to - gap.from) / 2);
+    const point = kind === "start" ? gap.to - pad : gap.from + pad;
+    if (!Number.isFinite(point) || point < lo || point > hi) continue;
+    const distance = Math.abs(point - edge);
+    if (distance < bestDistance) {
+      best = point;
+      bestDistance = distance;
+    }
+  }
+  return best;
+}
+
+const overlaps = (a: { start: number; end: number }, b: { start: number; end: number }) =>
+  a.start < b.end - 1e-6 && a.end > b.start + 1e-6;
+
+/**
+ * Code guards on a beat the model asked for: edges move off a cut sentence (see `snapEdge`), and an end inside a frozen
+ * or black range moves back to where that range starts. A change that would make the beat shorter than BEAT_LIMITS.min
+ * or run into a beat already taken is not made.
+ */
+function refineBeat(
+  range: { start: number; end: number },
+  input: Pick<PlanInput, "start" | "end"> & Partial<Pick<PlanInput, "words" | "avoid">>,
+  taken: { start: number; end: number }[],
+): { start: number; end: number } {
+  const fits = (candidate: { start: number; end: number }) =>
+    candidate.end - candidate.start >= BEAT_LIMITS.min && !taken.some((other) => overlaps(candidate, other));
+  let result = range;
+  const gaps = speechGaps(input.words ?? []);
+  if (gaps.length > 0) {
+    const start = round3(snapEdge(range.start, "start", gaps, input.start, range.end - BEAT_LIMITS.min));
+    const end = round3(snapEdge(range.end, "end", gaps, start + BEAT_LIMITS.min, input.end));
+    for (const candidate of [
+      { start, end },
+      { start, end: range.end },
+      { start: range.start, end },
+    ]) {
+      if (fits(candidate)) {
+        result = candidate;
+        break;
+      }
+    }
+  }
+  for (const stretch of input.avoid ?? []) {
+    if (stretch.kind === "frozen") continue;
+    // A beat that opens on a black or dark stretch opens on the next visible picture (and off a cut sentence).
+    if (result.start < stretch.start - 1e-6 || result.start >= stretch.end - 0.05) continue;
+    const start = round3(snapEdge(stretch.end, "start", gaps, stretch.end, result.end - BEAT_LIMITS.min));
+    if (fits({ start, end: result.end })) result = { start, end: result.end };
+  }
+  for (const stretch of input.avoid ?? []) {
+    if (result.end <= stretch.start + 1e-6 || result.end > stretch.end + 0.05) continue;
+    // Back to where the stretch starts, then off a cut sentence again without going back into it.
+    const limit = stretch.start;
+    const end = round3(Math.min(limit, snapEdge(limit, "end", gaps, result.start + BEAT_LIMITS.min, limit)));
+    if (fits({ start: result.start, end })) result = { start: result.start, end };
+  }
+  return result;
+}
+
 /**
  * Validates the model's answer: beats inside the clip (the model counts from the clip start, beats are stored in
- * source time), no overlap (a later beat loses the part an earlier one already took), closed lists checked, a music or
- * banner treatment without its mood or text downgraded to "none". Throws PlanFormatError when no beat is left.
+ * source time), no overlap (a later beat loses the part an earlier one already took), edges moved off a cut sentence
+ * and an end inside a frozen or black stretch moved back (`refineBeat`), closed lists checked, a music or banner
+ * treatment without its mood or text downgraded to "none". Throws PlanFormatError when no beat is left.
  */
-export function beatsFromAnswer(raw: unknown, input: Pick<PlanInput, "start" | "end" | "music">): PlanAnswer {
+export function beatsFromAnswer(
+  raw: unknown,
+  input: Pick<PlanInput, "start" | "end" | "music"> & Partial<Pick<PlanInput, "words" | "avoid">>,
+): PlanAnswer {
   const answer = raw as { story?: unknown; beats?: unknown } | null;
   if (typeof answer !== "object" || answer === null || !Array.isArray(answer.beats))
     throw new PlanFormatError("the answer has no beats list");
@@ -348,7 +501,7 @@ export function beatsFromAnswer(raw: unknown, input: Pick<PlanInput, "start" | "
       taken,
     );
     if (!free || free.end - free.start < BEAT_LIMITS.min) continue;
-    const range = { start: round3(free.start), end: round3(free.end) };
+    const range = refineBeat({ start: round3(free.start), end: round3(free.end) }, input, taken);
     taken.push(range);
     let treatment = pickOf(BEAT_TREATMENTS, entry.treatment) ?? "none";
     let music: MusicMood | null = null;
@@ -389,6 +542,10 @@ export interface CompileContext {
   impacts: { time: number; strength: number }[];
   /** Library file of a music bed of the mood; null when there is none. */
   musicFile: (mood: MusicMood) => string | null;
+  /** 0..1 vertical centre of the caption block (`clip.settings.captionY`); the banner stays clear of it. Default 0.7. */
+  captionY?: number;
+  /** Output rows of the facecam panel in the clip's layout; the banner stays clear of it. Absent or null = no panel. */
+  camBand?: { from: number; to: number } | null;
 }
 
 /** A window of `length` seconds inside the beat: just before the strongest impact in it, else ending the beat. */
@@ -401,12 +558,32 @@ function windowIn(beat: Beat, length: number, impacts: CompileContext["impacts"]
   return { start: round3(start), end: round3(start + len) };
 }
 
-function bannerElement(text: string): TextWatermark {
+/** Centre row of a banner that covers neither the captions (centred at `captionY`, 0..1) nor the facecam panel. */
+export function bannerRow(captionY: number, cam: { from: number; to: number } | null = null): number {
+  const height = OUTPUT_SIZE.height;
+  const caption = captionY * height;
+  const bands = [{ from: caption - CAPTION_HALF, to: caption + CAPTION_HALF }, ...(cam ? [cam] : [])].toSorted(
+    (a, b) => a.from - b.from,
+  );
+  const free: { from: number; to: number }[] = [];
+  let cursor = 0;
+  for (const band of bands) {
+    if (band.from > cursor) free.push({ from: cursor, to: Math.min(band.from, height) });
+    cursor = Math.max(cursor, band.to);
+  }
+  if (cursor < height) free.push({ from: cursor, to: height });
+  const widest = free.toSorted((a, b) => b.to - b.from - (a.to - a.from))[0];
+  if (widest && widest.to - widest.from >= BANNER_SIZE + 2 * BANNER_MARGIN)
+    return round3((widest.from + widest.to) / 2);
+  return Math.abs(BANNER_Y_TOP - caption) >= Math.abs(BANNER_Y_LOW - caption) ? BANNER_Y_TOP : BANNER_Y_LOW;
+}
+
+function bannerElement(text: string, y: number): TextWatermark {
   return {
     id: uid(),
     kind: "text",
     x: OUTPUT_SIZE.width / 2,
-    y: BANNER_Y,
+    y,
     rotation: 0,
     opacity: 1,
     onThumbnail: false,
@@ -424,7 +601,8 @@ export function compileBeats(planned: PlannedBeat[], context: CompileContext): T
   const items: TimelineItem[] = [];
   planned.forEach(({ beat, music, banner }, index) => {
     const id = (suffix: string) => `${beat.id}-${suffix}`;
-    const whole = { start: beat.start, end: beat.end };
+    // A whole-beat item lasts at most ITEM_LIMITS.max: a longer beat gets it over its first part only.
+    const whole = { start: beat.start, end: round3(Math.min(beat.end, beat.start + ITEM_LIMITS.max)) };
     switch (beat.treatment) {
       case "none":
         break;
@@ -501,7 +679,7 @@ export function compileBeats(planned: PlannedBeat[], context: CompileContext): T
             kind: "overlay",
             start: beat.start,
             end: round3(Math.min(beat.end, beat.start + BANNER_SECONDS)),
-            element: bannerElement(banner),
+            element: bannerElement(banner, bannerRow(context.captionY ?? DEFAULT_CAPTION_Y, context.camBand ?? null)),
             overTeaser: false,
             animation: "pop",
           });
@@ -574,6 +752,125 @@ async function readJson<T>(path: string): Promise<T | null> {
   return (await file.exists()) ? ((await file.json()) as T) : null;
 }
 
+/** At most this many frozen/black stretches go to the model (the longest ones). */
+const MAX_AVOID = 12;
+
+/**
+ * Dark stretches are found from the brightness of the source: one ffmpeg pass over the clip at DARK_FPS samples a
+ * second. A sample is dark when its mean luma (0..255; limited-range black is 16) is at most DARK_YAVG and below
+ * DARK_SHARE of the clip's median, so a game that is dark throughout does not mark everything; a run of dark samples
+ * is a stretch from DARK_MIN_SECONDS on.
+ */
+const DARK_FPS = 5;
+const DARK_YAVG = 32;
+const DARK_SHARE = 0.7;
+const DARK_MIN_SECONDS = 0.6;
+
+/** Mean luma samples from `signalstats` metadata text (`pts_time:` line, then `YAVG=` line); time = `offset` + pts. */
+export function parseBrightness(text: string, offset: number): { time: number; yavg: number }[] {
+  const samples: { time: number; yavg: number }[] = [];
+  for (const match of text.matchAll(/pts_time:([\d.]+)\s+lavfi\.signalstats\.YAVG=([\d.]+)/g)) {
+    samples.push({ time: offset + Number(match[1]), yavg: Number(match[2]) });
+  }
+  return samples;
+}
+
+/** Runs of dark samples (see DARK_YAVG) as ranges of kind "dark". */
+export function darkRanges(samples: { time: number; yavg: number }[]): AvoidRange[] {
+  if (samples.length === 0) return [];
+  const median = samples.map((sample) => sample.yavg).toSorted((a, b) => a - b)[samples.length >> 1]!;
+  const ranges: AvoidRange[] = [];
+  let from: number | null = null;
+  let last = 0;
+  const close = () => {
+    if (from !== null && last + 1 / DARK_FPS - from >= DARK_MIN_SECONDS) {
+      ranges.push({ start: round3(from), end: round3(last + 1 / DARK_FPS), kind: "dark" });
+    }
+    from = null;
+  };
+  for (const sample of samples) {
+    if (sample.yavg <= DARK_YAVG && sample.yavg < DARK_SHARE * median) {
+      from ??= sample.time;
+      last = sample.time;
+    } else close();
+  }
+  close();
+  return ranges;
+}
+
+/** Dark stretches of the source between `start` and `end`; one ffmpeg pass, a second or two for a clip. */
+export async function measureDark(
+  sourcePath: string,
+  start: number,
+  end: number,
+  signal?: AbortSignal,
+): Promise<AvoidRange[]> {
+  const { stdout } = await run(
+    BIN.ffmpeg,
+    [
+      "-nostdin",
+      "-v",
+      "error",
+      "-ss",
+      start.toFixed(3),
+      "-t",
+      (end - start).toFixed(3),
+      "-i",
+      sourcePath,
+      "-an",
+      "-vf",
+      `fps=${DARK_FPS},scale=64:36,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-`,
+      "-f",
+      "null",
+      "-",
+    ],
+    { signal },
+  );
+  return darkRanges(parseBrightness(stdout, start));
+}
+
+/**
+ * Stretches of the source inside the clip whose picture is frozen or black. Sources: the frozen ranges of the source
+ * events, and, when the faults come from a review, the black and frozen faults of the clip's measured render, mapped
+ * from output time back to source time through the time map of the timeline that was rendered (intro, teaser, beats
+ * and slowmo all shift output time). A QA record of another render is ignored.
+ */
+export function avoidRanges(
+  clip: Pick<Clip, "start" | "end" | "timeline" | "settings" | "qa" | "render">,
+  events: SourceEvents | null,
+  faults: ReviewFault[],
+  library: LibraryItem[],
+  dark: AvoidRange[] = [],
+): AvoidRange[] {
+  const found: AvoidRange[] = [];
+  const add = (start: number, end: number, kind: AvoidRange["kind"]) => {
+    const from = Math.max(start, clip.start);
+    const to = Math.min(end, clip.end);
+    if (to - from > 0) found.push({ start: round3(from), end: round3(to), kind });
+  };
+  for (const range of events?.frozen ?? []) add(range.start, range.end, "frozen");
+  for (const range of dark) add(range.start, range.end, range.kind);
+  const { qa } = clip;
+  if (faults.length > 0 && qa && qa.renderedAt === clip.render.renderedAt) {
+    const lengthOf = (file: string | null) => library.find((item) => item.file === file)?.duration ?? 0;
+    const map = buildTimeMap(
+      { start: clip.start, end: clip.end, timeline: clip.timeline },
+      { introDuration: lengthOf(clip.settings.intro), outroDuration: lengthOf(clip.settings.outro) },
+    );
+    for (const fault of qa.faults) {
+      if ((fault.check !== "black" && fault.check !== "frozen") || fault.time === null) continue;
+      const at = map.toSource(fault.time);
+      if (at === null) continue;
+      const length = Number(/for (\d+(?:\.\d+)?) s/.exec(fault.detail)?.[1]);
+      add(at, at + (length > 0 ? length : 0.5), fault.check);
+    }
+  }
+  return found
+    .toSorted((a, b) => b.end - b.start - (a.end - a.start))
+    .slice(0, MAX_AVOID)
+    .toSorted((a, b) => a.start - b.start);
+}
+
 /**
  * Plans one clip: asks the model for beats (with the transcript, speakers, events and frames at impacts), validates
  * the answer, compiles the treatments and saves the clip's whole timeline (beats plus the compiled items) through
@@ -615,7 +912,19 @@ export async function planClip(
         console.warn(`Event analysis failed, planning without events: ${(error as Error).message}`);
       }
     }
+    // Brightness evidence: a beat should not open or end on a near-black stretch the events do not call black.
+    let dark: AvoidRange[] = [];
+    if (advancedOn("events", opts.force)) {
+      try {
+        dark = await measureDark(paths.source, clip.start, clip.end, signal);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        console.warn(`Brightness scan failed, planning without it: ${(error as Error).message}`);
+      }
+    }
+    const audioEvents = transcript && advancedOn("events", opts.force) ? audioEventsOf(transcript) : [];
     const music = library.filter((item) => item.kind === "sound" && item.mood !== undefined);
+    const avoid = avoidRanges(clip, events, opts.faults ?? [], library, dark);
     const input: PlanInput = {
       start: clip.start,
       end: clip.end,
@@ -623,11 +932,13 @@ export async function planClip(
       reason: clip.reason,
       words: transcript?.segments.flatMap((segment) => segment.words) ?? [],
       language: transcript?.language ?? null,
+      ...(audioEvents.length > 0 ? { audioEvents } : {}),
       events,
       music,
       faults: opts.faults ?? [],
       previous: (opts.faults?.length ?? 0) > 0 ? (clip.timeline.beats ?? []) : [],
       rules: advancedRules(opts.force),
+      ...(avoid.length > 0 ? { avoid } : {}),
     };
 
     // Frames are a help, not a need: text-only is the fallback when the transport cannot take images.
@@ -659,8 +970,17 @@ export async function planClip(
     }
     if (!answer) throw new Error(`The model did not return a usable story plan: ${lastError?.message ?? "no answer"}`);
 
+    const layout = computeLayout(
+      { width: project.source.width, height: project.source.height },
+      project.webcam.rect,
+      clip.settings,
+      OUTPUT_SIZE,
+    );
+    const cam = layout.layers.find((layer) => layer.role === "cam");
     const items = compileBeats(answer.beats, {
       impacts: events?.impacts ?? [],
+      captionY: clip.settings.captionY,
+      camBand: cam ? { from: cam.dst.y, to: cam.dst.y + cam.dst.h } : null,
       musicFile: (mood) => music.find((item) => item.mood === mood)?.file ?? null,
     });
     const timeline = parseTimeline({ items, teaser: null, beats: answer.beats.map((planned) => planned.beat) });
