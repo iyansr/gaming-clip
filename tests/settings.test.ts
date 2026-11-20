@@ -254,6 +254,11 @@ describe("settings", () => {
       ["jobs too high", { renderJobs: 5 }],
       ["jobs fraction", { renderJobs: 1.5 }],
       ["jobs string", { renderJobs: "2" }],
+      ["advanced switch not a boolean", { advancedMode: "true" }],
+      ["advanced feature not a boolean", { advQualityChecks: 1 }],
+      ["loudness target too low", { advLoudnessTarget: -31 }],
+      ["loudness target too high", { advLoudnessTarget: -4 }],
+      ["loudness target a string", { advLoudnessTarget: "-14" }],
     ];
     for (const [name, body] of bad) {
       const res = await patch(server, body);

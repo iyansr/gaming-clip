@@ -254,6 +254,27 @@ built-in default. Only the guidance is editable: the JSON answer format, timesta
 length limits are always appended in code, so a custom prompt cannot break parsing. Change them
 through the web UI (or `PATCH /api/settings`); there is no env variable.
 
+## 11. Advanced mode (optional)
+
+Settings > Advanced has one master switch, **Advanced mode** (`advancedMode`, off by default), and a
+checkbox per feature under it. A feature runs only when the switch and its own checkbox are on; with
+the switch off nothing changes. Do not turn it on for the user unless they ask.
+
+- **Events** (`advEvents`, needs the Highlight AI): one ffmpeg pass over the source writes
+  `events.json` (loud impacts, quiet stretches, frozen stretches; once per download). The marks are
+  shown to the highlight AI and to AI edit next to the loudness marks.
+- **Quality checks** (`advQualityChecks`, target `advLoudnessTarget` LUFS, -30..-5, default -14): after
+  each render the mp4 is measured for one-frame flashes and black frames, frozen pictures, integrated
+  loudness (+/-2 LU of the target), true peak above -1 dBTP, and sounds or voice effects more than
+  6 LU louder than the speech. Flashes, looks, intro/outro and the teaser join are treated as
+  intended. It reports only: nothing is fixed or re-rendered.
+- `bun run clip render <id> --advanced` (also `clip new` and `clip rerun`) switches the master switch on
+  for that run only; the feature checkboxes still apply. Set the checkboxes through the web UI or
+  `PATCH /api/settings`.
+- Read the result with `bun run clip show <id>`: a QA column (`ok`, `3 faults`, `-` = never checked)
+  and one `[check] detail` line per fault; `--json` has it in `.clips[].qa`. A fault is a pointer to look
+  at that moment of the render, not a verdict. If a check could not run, the project warning says so.
+
 ## Other commands
 
 ```bash

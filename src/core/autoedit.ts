@@ -18,18 +18,20 @@ import {
   type OverlayAnimation,
   type OverlayItem,
   type Project,
+  type SourceEvents,
   type TextWatermark,
   type TimelineItem,
   type Transcript,
   type VoiceFx,
   type Watermark,
 } from "../shared/types";
+import { impactLabel, loadOrAnalyzeEvents } from "./analyze";
 import { projectPaths } from "./config";
 import { listLibrary } from "./library";
 import { chatJson, type ChatMessage, LlmTruncatedError } from "./llm";
 import { parseTimeline, patchClip } from "./pipeline";
 import { DEFAULT_EDIT_GUIDANCE } from "./prompts";
-import { llmConfigured } from "./settings";
+import { advancedOn, llmConfigured } from "./settings";
 import { ConflictError, getProject, markBusy, NotFoundError, ValidationError } from "./store";
 
 /** Most transcript characters sent to the model. */
@@ -123,6 +125,8 @@ export interface EditInput {
   library: LibraryItem[];
   /** Focus points of the current layout, in output-frame fractions. */
   focus: EditFocusPoints;
+  /** Impacts and quiet stretches of the source (Advanced mode); null or absent = no such marks in the transcript. */
+  events?: SourceEvents | null;
 }
 
 /** Baseline loudness: the median of the audible part of the envelope (a whole video, not just the clip). */
@@ -162,24 +166,50 @@ function loudLabel(
   return diff >= 9 ? `LOUD +${Math.round(diff)}dB` : null;
 }
 
+/** Quiet stretches shorter than this are not listed in the clip transcript. */
+const QUIET_LINE_SECONDS = 1.5;
+
 /**
  * Transcript lines of the clip with CLIP-RELATIVE times, e.g. `[1.2 -> 2.8] oh my god (LOUD +14dB)`.
- * Empty when the clip has no speech.
+ * With source events the lines also carry `IMPACT`, and impacts and quiet stretches outside speech get lines of their
+ * own. Empty when the clip has no speech (and no events to show).
  */
 function editTranscript(input: EditInput): string {
-  if (!input.transcript) return "";
+  const { events } = input;
+  if (!input.transcript && !events) return "";
   const baseline = baselineOf(input.loudness);
-  const lines: string[] = [];
-  for (const segment of input.transcript.segments) {
+  const rows: { at: number; line: string }[] = [];
+  const spoken: { from: number; to: number }[] = [];
+  for (const segment of input.transcript?.segments ?? []) {
     if (segment.end <= input.start || segment.start >= input.end) continue;
     const from = Math.max(segment.start, input.start);
     const to = Math.min(segment.end, input.end);
-    const label = loudLabel(input.loudness, baseline, from, to);
-    lines.push(
-      `[${(from - input.start).toFixed(1)} -> ${(to - input.start).toFixed(1)}] ${segment.text.trim()}${label ? ` (${label})` : ""}`,
-    );
+    const notes = [loudLabel(input.loudness, baseline, from, to), impactLabel(events, from, to)].filter(Boolean);
+    spoken.push({ from, to });
+    rows.push({
+      at: from,
+      line: `[${(from - input.start).toFixed(1)} -> ${(to - input.start).toFixed(1)}] ${segment.text.trim()}${notes.length ? ` (${notes.join(", ")})` : ""}`,
+    });
   }
-  const text = lines.join("\n");
+  if (events) {
+    const spokenAt = (from: number, to: number) => spoken.some((range) => range.from < to && range.to > from);
+    for (const impact of events.impacts) {
+      if (impact.time < input.start || impact.time > input.end || spokenAt(impact.time, impact.time)) continue;
+      const at = (impact.time - input.start).toFixed(1);
+      rows.push({ at: impact.time, line: `[${at} -> ${at}] (no speech, IMPACT)` });
+    }
+    for (const range of events.quiet) {
+      const from = Math.max(range.start, input.start);
+      const to = Math.min(range.end, input.end);
+      if (to - from < QUIET_LINE_SECONDS || spokenAt(from, to)) continue;
+      rows.push({
+        at: from,
+        line: `[${(from - input.start).toFixed(1)} -> ${(to - input.start).toFixed(1)}] (quiet)`,
+      });
+    }
+    rows.sort((a, b) => a.at - b.at);
+  }
+  const text = rows.map((row) => row.line).join("\n");
   return text.length > MAX_TRANSCRIPT_CHARS ? `${text.slice(0, MAX_TRANSCRIPT_CHARS)}…` : text;
 }
 
@@ -249,7 +279,7 @@ function editFormat(): string {
 }
 
 /** Messages for one edit: facts, then the editable guidance, then the fixed output format. */
-function editMessages(input: EditInput, guidance: string): ChatMessage[] {
+export function editMessages(input: EditInput, guidance: string): ChatMessage[] {
   const sounds = input.library.filter((item) => item.kind === "sound");
   const stickers = input.library.filter((item) => item.kind === "sticker");
   const transcript = editTranscript(input);
@@ -270,7 +300,7 @@ function editMessages(input: EditInput, guidance: string): ChatMessage[] {
     "Library stickers (place one by its name):",
     stickers.length ? stickers.map(describeLibrary).join("\n") : "(none)",
     "",
-    "What is said in the clip (times in seconds from the start of the clip; LOUD marks a spike over the audio baseline):",
+    `What is said in the clip (times in seconds from the start of the clip; LOUD marks a spike over the audio baseline${input.events ? "; IMPACT marks a low-frequency thud on a sudden change of picture, quiet marks silence" : ""}):`,
     transcript || "(no speech in this clip)",
   ];
   return [
@@ -718,6 +748,18 @@ export async function generateEdit(
       readJson<LoudnessEnvelope>(paths.loudness),
       listLibrary(),
     ]);
+    const focus = clipFocus(project, clip);
+    // The source is known here: clipFocus throws without one. Events are optional input: a failed analysis only
+    // drops the marks, like in the highlights stage.
+    let events: SourceEvents | null = null;
+    if (advancedOn("events")) {
+      try {
+        events = await loadOrAnalyzeEvents(paths, project.source!.duration, undefined, signal);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        console.warn(`Event analysis failed, editing without events: ${(error as Error).message}`);
+      }
+    }
     const input: EditInput = {
       start: clip.start,
       end: clip.end,
@@ -726,7 +768,8 @@ export async function generateEdit(
       transcript,
       loudness,
       library,
-      focus: clipFocus(project, clip),
+      focus,
+      events,
     };
 
     let planned: ClipTimeline | null = null;

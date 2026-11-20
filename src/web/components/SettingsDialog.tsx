@@ -15,6 +15,7 @@ import type { WhisperModelStatus } from "../../core/whisper-models";
 import { api, errorMessage } from "../lib/api";
 import { buildPatch, draftFrom, type Draft, type SettingsResponse } from "../lib/settings";
 import { useToast } from "../lib/toast";
+import { AdvancedSection } from "./settings/AdvancedSection";
 import { AiSection } from "./settings/AiSection";
 import { AboutSection, RenderingSection } from "./settings/OtherSections";
 import { PromptsSection } from "./settings/PromptsSection";
@@ -242,6 +243,7 @@ function SettingsForm({ onDirty, onSaved, onClose, requestClose, confirmDiscard,
         <PromptsSection {...section} />
         <TranscriptionSection {...section} models={models} onDownload={download} />
         <RenderingSection {...section} />
+        <AdvancedSection {...section} />
         <AboutSection info={loaded.info} />
       </div>
       <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-zinc-800 bg-zinc-950 px-5 py-3">

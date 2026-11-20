@@ -2,7 +2,15 @@ import { readFileSync } from "node:fs";
 import { chmod, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { LLM_EFFORTS, type LlmEffort, MAX_PROMPT_CHARS, MAX_RENDER_JOBS, MODEL_NAME_PATTERN } from "../shared/settings";
+import {
+  DEFAULT_LOUDNESS_TARGET,
+  LLM_EFFORTS,
+  LOUDNESS_TARGET_RANGE,
+  type LlmEffort,
+  MAX_PROMPT_CHARS,
+  MAX_RENDER_JOBS,
+  MODEL_NAME_PATTERN,
+} from "../shared/settings";
 import { WORKSPACE_DIR, whisperModelFile } from "./config";
 import { DEFAULT_HIGHLIGHT_GUIDANCE, DEFAULT_SOCIAL_GUIDANCE } from "./prompts";
 import { ConflictError, ValidationError } from "./store";
@@ -84,6 +92,10 @@ export const SETTING_FIELDS = [
   "socialModel",
   "highlightEffort",
   "autoeditEffort",
+  "advancedMode",
+  "advEvents",
+  "advQualityChecks",
+  "advLoudnessTarget",
 ] as const;
 export type SettingField = (typeof SETTING_FIELDS)[number];
 
@@ -107,6 +119,14 @@ export interface SettingValues {
   /** Thinking level of the "find moments" and "AI edit" calls; "auto" = the model's or app's default. */
   highlightEffort: LlmEffort;
   autoeditEffort: LlmEffort;
+  /** Advanced mode master switch; with it off no Advanced feature runs, whatever its own field says. Read via `advancedOn`. */
+  advancedMode: boolean;
+  /** Advanced: measure impacts, quiet and frozen ranges of the source and show them to the highlight AI and AI edit. */
+  advEvents: boolean;
+  /** Advanced: measure each render (flash, black, frozen, loudness, true peak, sound over voice) and report faults. */
+  advQualityChecks: boolean;
+  /** Integrated loudness the quality checks expect, in LUFS. */
+  advLoudnessTarget: number;
 }
 
 export type SettingSource = "env" | "settings" | "default";
@@ -134,6 +154,10 @@ const DEFAULTS: SettingValues = {
   socialModel: "",
   highlightEffort: "auto",
   autoeditEffort: "auto",
+  advancedMode: false,
+  advEvents: false,
+  advQualityChecks: false,
+  advLoudnessTarget: DEFAULT_LOUDNESS_TARGET,
 };
 
 export const settingsPath = () => join(WORKSPACE_DIR, "settings.json");
@@ -235,6 +259,23 @@ function parseField(field: SettingField, value: unknown): SettingValues[SettingF
         throw new ValidationError(`renderJobs must be a whole number from 1 to ${MAX_RENDER_JOBS}`);
       }
       return value;
+    case "advancedMode":
+    case "advEvents":
+    case "advQualityChecks":
+      if (typeof value !== "boolean") throw new ValidationError(`${field} must be true or false`);
+      return value;
+    case "advLoudnessTarget":
+      if (
+        typeof value !== "number" ||
+        !Number.isFinite(value) ||
+        value < LOUDNESS_TARGET_RANGE.min ||
+        value > LOUDNESS_TARGET_RANGE.max
+      ) {
+        throw new ValidationError(
+          `advLoudnessTarget must be a number of LUFS from ${LOUDNESS_TARGET_RANGE.min} to ${LOUDNESS_TARGET_RANGE.max}`,
+        );
+      }
+      return value;
   }
 }
 
@@ -308,6 +349,10 @@ function lockingEnv(field: SettingField): string | null {
     case "socialModel":
     case "highlightEffort":
     case "autoeditEffort":
+    case "advancedMode":
+    case "advEvents":
+    case "advQualityChecks":
+    case "advLoudnessTarget":
       return null;
   }
 }
@@ -421,6 +466,28 @@ export function getLlm(task?: LlmTask): LlmConfig {
 
 export function llmConfigured(): boolean {
   return getSettings().values.aiMode !== "off";
+}
+
+export type AdvancedFeature = "events" | "qualityChecks";
+
+const ADVANCED_FIELDS = {
+  events: "advEvents",
+  qualityChecks: "advQualityChecks",
+} as const satisfies Record<AdvancedFeature, SettingField>;
+
+/**
+ * The only reader of the Advanced fields: true when Advanced mode is on (or `force`d for one run by `--advanced`) and
+ * the feature's own checkbox is on. Features fed to the AI also need an AI mode other than "off".
+ */
+export function advancedOn(feature: AdvancedFeature, force = false): boolean {
+  const { values } = getSettings();
+  if (!(values.advancedMode || force) || !values[ADVANCED_FIELDS[feature]]) return false;
+  return feature !== "events" || values.aiMode !== "off";
+}
+
+/** Loudness target of the quality checks, in LUFS. A value, not a gate: callers check `advancedOn("qualityChecks")` first. */
+export function advancedLoudnessTarget(): number {
+  return getSettings().values.advLoudnessTarget;
 }
 
 /** Rules that span fields, checked on the merged result of a change. */

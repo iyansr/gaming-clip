@@ -34,6 +34,11 @@ export interface Draft {
   /** The guidance text as shown in the editor: the saved prompt, or the built-in default when none is saved. */
   highlightPrompt: string;
   socialPrompt: string;
+  advancedMode: boolean;
+  advEvents: boolean;
+  advQualityChecks: boolean;
+  /** Loudness the quality checks expect, in LUFS. */
+  advLoudnessTarget: number;
 }
 
 export function draftFrom(settings: SettingsResponse): Draft {
@@ -55,6 +60,10 @@ export function draftFrom(settings: SettingsResponse): Draft {
     renderJobs: values.renderJobs,
     highlightPrompt: values.highlightPrompt || settings.defaults.highlightPrompt,
     socialPrompt: values.socialPrompt || settings.defaults.socialPrompt,
+    advancedMode: values.advancedMode,
+    advEvents: values.advEvents,
+    advQualityChecks: values.advQualityChecks,
+    advLoudnessTarget: values.advLoudnessTarget,
   };
 }
 
@@ -83,6 +92,11 @@ export function buildPatch(draft: Draft, settings: SettingsResponse): SettingsPa
   if (free("defaultLanguage") && draft.defaultLanguage !== values.defaultLanguage)
     patch.defaultLanguage = draft.defaultLanguage;
   if (free("renderJobs") && draft.renderJobs !== values.renderJobs) patch.renderJobs = draft.renderJobs;
+  for (const field of ["advancedMode", "advEvents", "advQualityChecks"] as const) {
+    if (free(field) && draft[field] !== values[field]) patch[field] = draft[field];
+  }
+  if (free("advLoudnessTarget") && draft.advLoudnessTarget !== values.advLoudnessTarget)
+    patch.advLoudnessTarget = draft.advLoudnessTarget;
   for (const field of ["highlightPrompt", "socialPrompt"] as const) {
     const fallback = settings.defaults[field];
     if (draft[field].trim() === (values[field] || fallback).trim()) continue;

@@ -1,4 +1,13 @@
-import type { HighlightEngine, LoudnessEnvelope, ProjectOptions, Segment, Transcript, Word } from "../shared/types";
+import type {
+  HighlightEngine,
+  LoudnessEnvelope,
+  ProjectOptions,
+  Segment,
+  SourceEvents,
+  Transcript,
+  Word,
+} from "../shared/types";
+import { impactLabel, quietShare } from "./analyze";
 import { chatJson, type ChatMessage } from "./llm";
 import { DEFAULT_HIGHLIGHT_GUIDANCE } from "./prompts";
 import { getSettings, llmConfigured } from "./settings";
@@ -18,6 +27,8 @@ export interface HighlightInput {
   duration: number;
   title: string;
   options: ProjectOptions;
+  /** Impacts and quiet stretches of the source (Advanced mode); null or absent = the transcript carries no such marks. */
+  events?: SourceEvents | null;
 }
 
 export interface HighlightResult {
@@ -33,6 +44,8 @@ const SILENCE_DB = -90;
 const SNAP_SECONDS = 3;
 const NMS_OVERLAP = 0.3;
 const LOUD_MARKER_DB = 9;
+/** A no-speech gap is marked quiet when at least this share of it is silent. */
+const QUIET_GAP_SHARE = 0.6;
 const MAX_TRANSCRIPT_CHUNK = 12_000;
 /**
  * Whisper often emits one segment for a minute of fast talk (on real streams, 40-60% of spoken time sat in segments
@@ -641,6 +654,7 @@ export function formatTranscript(
   transcript: Transcript,
   loudness: LoudnessEnvelope | null,
   range?: { from: number; to: number },
+  events?: SourceEvents | null,
 ): string {
   const inRange = (item: { start: number; end: number }) => !range || (item.end > range.from && item.start < range.to);
   const segments = collapseRepeats(
@@ -683,6 +697,12 @@ export function formatTranscript(
     if (diff < LOUD_MARKER_DB) return null;
     return `LOUD +${Math.round(diff)}dB`;
   };
+  /** Marks of a no-speech gap or a spoken line from the source events; none without events. */
+  const eventNotes = (from: number, to: number, gap: boolean): (string | null)[] => {
+    if (!events) return [];
+    const quiet = gap && quietShare(events, from, to) >= QUIET_GAP_SHARE ? "quiet" : null;
+    return [impactLabel(events, from, to), quiet];
+  };
   const formatTime = (seconds: number): string => {
     const tenths = Math.max(0, Math.round(seconds * 10));
     const hours = Math.floor(tenths / 36_000);
@@ -697,19 +717,28 @@ export function formatTranscript(
   let cursor = range ? Math.max(0, range.from) : 0;
   const endBound = range ? range.to : videoEnd;
   for (const segment of segments) {
-    if (segment.start - cursor > 5) {
-      const label = loudLabel(cursor, segment.start);
+    const gap = segment.start - cursor;
+    // With events, a short gap still gets a line when an impact lands in it (it belongs to neither spoken line).
+    if (gap > 5 || (events && gap > 0 && impactLabel(events, cursor, segment.start))) {
+      const label = [loudLabel(cursor, segment.start), ...eventNotes(cursor, segment.start, true)]
+        .filter(Boolean)
+        .join(", ");
       if (label) lines.push(`[${formatTime(cursor)} -> ${formatTime(segment.start)}] (no speech, ${label})`);
     }
-    const label = loudLabel(segment.start, segment.end);
-    const notes = [segment.repeats > 1 ? `repeated ${segment.repeats}x` : null, label].filter(Boolean).join(", ");
+    const notes = [
+      segment.repeats > 1 ? `repeated ${segment.repeats}x` : null,
+      loudLabel(segment.start, segment.end),
+      ...eventNotes(segment.start, segment.end, false),
+    ]
+      .filter(Boolean)
+      .join(", ");
     lines.push(
       `[${formatTime(segment.start)} -> ${formatTime(segment.end)}] ${segment.text}${notes ? ` (${notes})` : ""}`,
     );
     cursor = Math.max(cursor, segment.end);
   }
   if (endBound - cursor > 5) {
-    const label = loudLabel(cursor, endBound);
+    const label = [loudLabel(cursor, endBound), ...eventNotes(cursor, endBound, true)].filter(Boolean).join(", ");
     if (label) lines.push(`[${formatTime(cursor)} -> ${formatTime(endBound)}] (no speech, ${label})`);
   }
   return lines.join("\n");
@@ -884,6 +913,7 @@ export function llmPrompt(
   chunk: TranscriptChunk,
   target: number | null,
   guidance: string = DEFAULT_HIGHLIGHT_GUIDANCE,
+  withEvents = false,
 ): string {
   const countLine =
     target === null
@@ -908,6 +938,11 @@ export function llmPrompt(
     "All times are seconds from the start of the video and must come from the transcript timestamps below. start must be less than end.",
     "Transcript lines show timestamps as [MM:SS.s -> MM:SS.s] (H:MM:SS.s on videos an hour or longer). Give start/end either as plain seconds or in that same MM:SS.s / H:MM:SS.s format.",
     'A line marked "repeated Nx" is usually a transcription glitch over music or game sound, not real speech. "LOUD +NdB" marks audio that much louder than the video\'s usual level (shouting, screaming, explosions).',
+    ...(withEvents
+      ? [
+          '"IMPACT" marks a moment with a low-frequency thud on a sudden change of picture (a crash, a hit, an explosion, a jump scare); "IMPACT xN" means several. "quiet" on a no-speech line means the audio there is silent.',
+        ]
+      : []),
     'Reply with JSON only, no prose: {"clips":[{"start":number,"end":number,"title":string,"reason":string,"score":number}]} where score is 0-100.',
     "",
     "Transcript chunk:",
@@ -922,7 +957,7 @@ async function llmHighlights(
   signal?: AbortSignal,
 ): Promise<HighlightResult> {
   const auto = input.options.clipCount === null;
-  const text = formatTranscript(input.transcript, input.loudness);
+  const text = formatTranscript(input.transcript, input.loudness, undefined, input.events);
   const chunks = chunkTranscript(text, MAX_TRANSCRIPT_CHUNK);
   if (!chunks.length) chunks.push({ text: "(no transcript)", start: 0, end: input.duration });
   const targets = auto ? null : allocateCounts(chunks, input.options.clipCount!);
@@ -949,6 +984,7 @@ async function llmHighlights(
               chunks[index]!,
               targets?.[index] ?? null,
               guidance,
+              !!input.events,
             ),
           },
         ],

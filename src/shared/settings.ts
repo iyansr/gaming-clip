@@ -10,3 +10,6 @@ export const LLM_EFFORTS = ["auto", "low", "medium", "high", "max"] as const;
 export type LlmEffort = (typeof LLM_EFFORTS)[number];
 /** Characters allowed in a model name: it can reach a shell command line (AI app presets), so no shell syntax. */
 export const MODEL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
+/** Loudness the Advanced quality checks expect (Settings > Advanced), in LUFS. -14 is documented by Spotify only. */
+export const DEFAULT_LOUDNESS_TARGET = -14;
+export const LOUDNESS_TARGET_RANGE = { min: -30, max: -5 } as const;

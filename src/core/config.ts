@@ -96,6 +96,8 @@ export interface ProjectPaths {
   audio: string;
   transcript: string;
   loudness: string;
+  /** events.json: impacts, quiet and frozen ranges of the source (Advanced mode, events feature). */
+  events: string;
   /** clips/: rendered shorts. */
   clipsDir: string;
 }
@@ -109,6 +111,7 @@ export function projectPaths(id: string): ProjectPaths {
     audio: join(dir, "audio.wav"),
     transcript: join(dir, "transcript.json"),
     loudness: join(dir, "loudness.json"),
+    events: join(dir, "events.json"),
     clipsDir: join(dir, "clips"),
   };
 }

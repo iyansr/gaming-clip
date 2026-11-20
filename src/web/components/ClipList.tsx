@@ -1,6 +1,6 @@
 import { AlertCircle, CheckCircle2, Captions, Clapperboard, FolderOpen, ImageIcon, Loader2, Plus } from "lucide-react";
 
-import type { Clip, ClipSource, Project } from "../../shared/types";
+import type { Clip, ClipQa, ClipSource, Project } from "../../shared/types";
 import { cn, FILE_MANAGER, fmtTime } from "../lib/format";
 import { Badge, Button, Empty, ProgressBar } from "./ui";
 
@@ -228,8 +228,12 @@ function ClipCard({
           </span>
         )}
         {r.status === "done" && (
-          <span className="flex items-center gap-1.5 text-xs text-emerald-400">
-            <CheckCircle2 className="size-3.5" aria-hidden /> Rendered
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-emerald-400">
+            <span className="flex items-center gap-1.5">
+              <CheckCircle2 className="size-3.5" aria-hidden /> Rendered
+            </span>
+            {/* Only for the render the check measured: a newer render has no verdict until it is checked. */}
+            {clip.qa && clip.qa.renderedAt === r.renderedAt && <QaBadge qa={clip.qa} />}
           </span>
         )}
         {r.status === "error" && (
@@ -257,5 +261,25 @@ function ClipCard({
         )}
       </div>
     </li>
+  );
+}
+
+/** Verdict of the Advanced quality checks. The faults are listed in the tooltip and, for screen readers, in hidden text. */
+function QaBadge({ qa }: { qa: ClipQa }) {
+  if (qa.passed && qa.faults.length === 0) {
+    return (
+      <Badge tone="good" title="Quality checks found no faults">
+        QA ok
+      </Badge>
+    );
+  }
+  const lines = qa.faults.map(
+    (fault) => `${fault.check}${fault.time === null ? "" : ` @ ${fault.time.toFixed(1)} s`}: ${fault.detail}`,
+  );
+  return (
+    <Badge tone="bad" title={lines.join("\n")}>
+      {qa.faults.length} {qa.faults.length === 1 ? "fault" : "faults"}
+      <span className="sr-only">: {lines.join("; ")}</span>
+    </Badge>
   );
 }

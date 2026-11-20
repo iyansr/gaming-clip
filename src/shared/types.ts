@@ -31,6 +31,19 @@ export interface LoudnessEnvelope {
   rms: number[];
 }
 
+/**
+ * Events measured on the source by one ffmpeg pass (Advanced mode, "events" feature), stored as events.json.
+ * An impact is a low-band audio onset that coincides with a frame-difference spike ("a jolt and a thud").
+ */
+export interface SourceEvents {
+  /** `strength` is 0..1. */
+  impacts: { time: number; strength: number }[];
+  /** Silent stretches of the audio. */
+  quiet: { start: number; end: number }[];
+  /** Stretches where the picture does not change. */
+  frozen: { start: number; end: number }[];
+}
+
 export interface Rect {
   x: number;
   y: number;
@@ -201,6 +214,20 @@ export interface ClipRender {
   renderedAt?: string;
 }
 
+export type QaCheck = "flash" | "black" | "frozen" | "loudness" | "truePeak" | "soundOverVoice";
+
+/** Measured checks of a rendered clip (Advanced mode, "quality checks" feature). Times are seconds into the output file. */
+export interface ClipQa {
+  passed: boolean;
+  faults: { check: QaCheck; time: number | null; detail: string }[];
+  /** Integrated loudness (LUFS) and true peak (dBTP) of the render, when measured. */
+  loudness: number | null;
+  truePeak: number | null;
+  checkedAt: string;
+  /** Render it was measured on (ClipRender.renderedAt); a newer render makes it stale. */
+  renderedAt: string;
+}
+
 /** Cover image of a clip: one reframed source frame with a headline, 1080x1920 JPEG. */
 export interface ClipThumbnail {
   /** Source time of the frame; null = pick automatically (sharp frame near the clip's loudest moment). */
@@ -237,6 +264,8 @@ export interface Clip {
   social: ClipSocial | null;
   /** Effects, overlays and sounds placed on the clip by the editor or the AI edit. */
   timeline: ClipTimeline;
+  /** Set after a render when Advanced quality checks ran; absent on clips never checked. */
+  qa?: ClipQa;
 }
 
 // ---------------------------------------------------------------------------------------------

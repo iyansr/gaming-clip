@@ -16,6 +16,7 @@ import {
   STAGE_ORDER,
   type CamElement,
   type Clip,
+  type ClipQa,
   type ClipSettings,
   type ClipSource,
   type ClipThumbnail,
@@ -30,6 +31,7 @@ import {
   type Project,
   type ProjectOptions,
   type Rect,
+  type SourceEvents,
   type SourceMeta,
   type StageId,
   type TimelineItem,
@@ -40,13 +42,15 @@ import {
   type Word,
 } from "../shared/types";
 import { MAX_WATERMARKS } from "../shared/watermark";
+import { loadOrAnalyzeEvents } from "./analyze";
 import { loudnessEnvelope } from "./audio";
 import { LIBRARY_DIR, projectPaths, type ProjectPaths } from "./config";
 import { fetchSource, probeMedia } from "./download";
 import { findHighlights } from "./highlights";
 import { libraryIndexSync, libraryPath } from "./library";
+import { qaClip } from "./qa";
 import { renderClip } from "./render";
-import { getSettings } from "./settings";
+import { advancedLoudnessTarget, advancedOn, getSettings } from "./settings";
 import {
   ConflictError,
   getProject,
@@ -141,6 +145,7 @@ export const WARNING_PREFIX = {
   highlights: "Highlights: ",
   render: "Render: ",
   thumbnail: "Thumbnail: ",
+  qa: "Quality checks: ",
 } as const;
 
 function replaceWarnings(project: Project, prefixes: string[], warnings: string[]): void {
@@ -154,6 +159,20 @@ function replaceThumbnailWarning(project: Project, clipId: string, message: stri
   const prefix = `${WARNING_PREFIX.thumbnail}Clip ${clipId}: `;
   project.warnings = project.warnings.filter((warning) => !warning.startsWith(prefix));
   if (message !== null) project.warnings.push(prefix + message);
+}
+
+/** Quality-check warnings are replaced per clip, like thumbnail warnings. */
+function replaceQaWarning(project: Project, clipId: string, message: string | null): void {
+  const prefix = `${WARNING_PREFIX.qa}Clip ${clipId}: `;
+  project.warnings = project.warnings.filter((warning) => !warning.startsWith(prefix));
+  if (message !== null) project.warnings.push(prefix + message);
+}
+
+/** Words of the project's transcript; none when it is missing. */
+async function transcriptWords(path: string): Promise<Word[]> {
+  const file = Bun.file(path);
+  if (!(await file.exists())) return [];
+  return ((await file.json()) as Transcript).segments.flatMap((segment) => segment.words);
 }
 
 const byStart = (a: Clip, b: Clip) => a.start - b.start;
@@ -827,6 +846,7 @@ function clearGeneratedThumbnail(clip: Clip, stale: string[]): void {
 function invalidateRender(clip: Clip, stale: string[]): void {
   if (isBusy(clip))
     throw new ConflictError(`Clip ${clip.id} is ${clip.render.status}; cancel the render before changing it`);
+  delete clip.qa;
   if (clip.render.file) stale.push(clip.render.file);
   clip.render = { status: "idle", progress: 0 };
 }
@@ -1046,6 +1066,8 @@ export function resetStages(project: Project, from?: StageId): void {
 export interface PipelineOptions {
   from?: StageId;
   skipHighlights?: boolean;
+  /** `--advanced`: Advanced mode on for this run even when its master switch is off (feature checkboxes still apply). */
+  advanced?: boolean;
 }
 
 type Report = (progress: number, message?: string) => void;
@@ -1075,9 +1097,14 @@ async function readJson<T>(path: string, what: string): Promise<T> {
   return (await file.json()) as T;
 }
 
+/** Share of the highlights stage's progress bar that measuring the source's events takes (Advanced, events). */
+const EVENTS_SHARE = 0.4;
+
 const STAGES: Record<StageId, (ctx: StageContext) => Promise<StageResult>> = {
   async download({ project, paths, report, signal }) {
     const source = await fetchSource(project.input, paths.dir, report, signal);
+    // Events were measured on the previous download.
+    await rm(paths.events, { force: true });
     return {
       message: source.title,
       commit(p) {
@@ -1136,12 +1163,37 @@ const STAGES: Record<StageId, (ctx: StageContext) => Promise<StageResult>> = {
     const source = requireSource(project);
     const transcript = await readJson<Transcript>(paths.transcript, "transcript");
     const loudness = await readJson<LoudnessEnvelope>(paths.loudness, "loudness envelope");
+    const warnings: string[] = [];
+    // Events (Advanced): measured once per download, then read from events.json; they take the first part of the bar.
+    let events: SourceEvents | undefined;
+    if (advancedOn("events", opts.advanced)) {
+      try {
+        events = await loadOrAnalyzeEvents(
+          paths,
+          source.duration,
+          (progress) => report(progress * EVENTS_SHARE, "Analyzing events"),
+          signal,
+        );
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        warnings.push(
+          `${WARNING_PREFIX.highlights}Event analysis failed, highlights were picked without it: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
     const result = await findHighlights(
-      { transcript, loudness, duration: source.duration, title: source.title, options: project.options },
-      (progress) => report(progress),
+      {
+        transcript,
+        loudness,
+        duration: source.duration,
+        title: source.title,
+        options: project.options,
+        ...(events ? { events } : {}),
+      },
+      (progress) => report(events ? EVENTS_SHARE + (1 - EVENTS_SHARE) * progress : progress),
       signal,
     );
-    const warnings = result.warnings.map((warning) => WARNING_PREFIX.highlights + warning);
+    warnings.push(...result.warnings.map((warning) => WARNING_PREFIX.highlights + warning));
     const picks: ClipFields[] = [];
     for (const candidate of result.candidates) {
       const pick = { ...candidate, start: Math.max(0, candidate.start), end: Math.min(source.duration, candidate.end) };
@@ -1260,22 +1312,34 @@ function thumbnailFileName(clip: Clip): string {
   return `${clip.id}-${clipSlug(clip.title) || "clip"}.jpg`;
 }
 
-export async function renderProjectClip(id: string, clipId: string, signal?: AbortSignal): Promise<Project> {
+export async function renderProjectClip(
+  id: string,
+  clipId: string,
+  signal?: AbortSignal,
+  opts: { advanced?: boolean } = {},
+): Promise<Project> {
   const release = await markBusy(id);
   try {
-    return await renderClipUnmarked(id, clipId, signal);
+    return await renderClipUnmarked(id, clipId, signal, opts);
   } finally {
     await release();
   }
 }
 
-async function renderClipUnmarked(id: string, clipId: string, signal?: AbortSignal): Promise<Project> {
+async function renderClipUnmarked(
+  id: string,
+  clipId: string,
+  signal: AbortSignal | undefined,
+  opts: { advanced?: boolean },
+): Promise<Project> {
   const paths = projectPaths(id);
   let oldFile: string | undefined;
   const started = await updateProject(id, (p) => {
     const clip = findClip(p, clipId);
     oldFile = clip.render.file;
     clip.render = { status: "rendering", progress: 0 };
+    // A quality report describes the file that is about to be replaced.
+    delete clip.qa;
   });
   const clip = findClip(started, clipId);
   const fileName = clipFileName(clip);
@@ -1318,6 +1382,28 @@ async function renderClipUnmarked(id: string, clipId: string, signal?: AbortSign
       signal,
     );
     await push.flush();
+    const renderedAt = new Date().toISOString();
+    // Advanced quality checks: report only. A failed measurement is a warning, never a failed render.
+    let qa: ClipQa | undefined;
+    let qaFailure: string | null = null;
+    if (advancedOn("qualityChecks", opts.advanced)) {
+      try {
+        qa = await qaClip(
+          {
+            path: outPath,
+            clip,
+            words: await transcriptWords(paths.transcript),
+            libraryDir: LIBRARY_DIR,
+            target: advancedLoudnessTarget(),
+            renderedAt,
+          },
+          signal,
+        );
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        qaFailure = `could not measure: ${error instanceof Error ? error.message : String(error)}`;
+      }
+    }
     let orphaned = false;
     const done = await updateProject(id, (p) => {
       const target = p.clips.find((candidate) => candidate.id === clipId);
@@ -1325,7 +1411,10 @@ async function renderClipUnmarked(id: string, clipId: string, signal?: AbortSign
         orphaned = true;
         return;
       }
-      target.render = { status: "done", progress: 1, file: fileName, renderedAt: new Date().toISOString() };
+      target.render = { status: "done", progress: 1, file: fileName, renderedAt };
+      if (qa) target.qa = qa;
+      else delete target.qa;
+      replaceQaWarning(p, clipId, qaFailure);
       if (missingTranscript) {
         replaceWarnings(p, [], [`${WARNING_PREFIX.render}Transcript missing: a clip was rendered without captions`]);
       }

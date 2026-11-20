@@ -30,6 +30,7 @@ import {
   type ClipFields,
   type PipelineOptions,
 } from "./core/pipeline";
+import { describeQa } from "./core/qa";
 import { runSetup } from "./core/setup";
 import { generateSocial, resolveLanguage } from "./core/social";
 import {
@@ -66,11 +67,13 @@ const USAGE = `Usage: bun run clip <command> [options]
   clip doctor                                  dependency table; exit 1 if anything is missing
   clip setup                                   download missing tools (ffmpeg, yt-dlp, whisper-cli) and models
   clip serve [--port N]                        start the web UI server
-  clip new <url|file>... [--lang auto] [--clips auto|N] [--min 20] [--max 60] [--no-highlights]
+  clip new <url|file>... [--lang auto] [--clips auto|N] [--min 20] [--max 60] [--no-highlights] [--advanced]
                                                create project(s) and run the pipeline to completion
                                                (--json prints an array of projects). --clips auto (the
-                                               default) lets the engine choose how many moments are worth posting
-  clip rerun <id> [--from <stage>] [--clips auto|N] [--min S] [--max S] [--no-highlights]
+                                               default) lets the engine choose how many moments are worth posting.
+                                               --advanced turns Advanced mode on for this run (the feature checkboxes in
+                                               Settings still choose what runs)
+  clip rerun <id> [--from <stage>] [--clips auto|N] [--min S] [--max S] [--no-highlights] [--advanced]
                                                run the pipeline again: without --from it resumes at the first
                                                unfinished stage (retry after a failure); stages: download,
                                                transcribe, highlights, webcam. Rerunning highlights replaces non-manual clips
@@ -109,7 +112,9 @@ const USAGE = `Usage: bun run clip <command> [options]
                                                {"kind":"blur"} | {"kind":"color","color":"#1e1b4b"} | {"kind":"image","file":<uploaded name>},
                                                "game": null | {"src":{x,y,w,h} (source px),"dst":{x,y,w,h} (1080x1920 px)},
                                                "cam": null | {"src","dst","feather":0..300,"radius":0..960,"border":0..40,"borderColor":"#rrggbb"}}
-  clip render <id> [--clips a,b|all]           default: selected clips; renders sequentially, prints the output files
+  clip render <id> [--clips a,b|all] [--advanced]
+                                               default: selected clips; renders sequentially, prints the output files.
+                                               --advanced: Advanced mode on for this run (quality checks; see clip show)
   clip thumbnail <id> [--clips a,b|all] [--time T|auto] [--text "..."] [--no-text] [--title-text]
                      [--style <id>] [--text-y 0..1]
                                                default: selected clips; makes their 1080x1920 cover images,
@@ -343,7 +348,13 @@ function showProject(project: Project): void {
     return;
   }
   console.log("  clips:");
-  const rows = [["ID", "TIME", "LEN", "SCORE", "SEL", "SOURCE", "LAYOUT", "SUBS", "THUMB", "RENDER", "TITLE"]];
+  // QA of the current render only: a cancelled or deleted render can leave an older report behind.
+  const qaOf = (clip: Clip) =>
+    clip.render.status === "done" && clip.qa?.renderedAt === clip.render.renderedAt ? clip.qa : undefined;
+  // The QA column appears once any clip has been checked, so projects without Advanced mode print as before.
+  const showQa = project.clips.some((clip) => qaOf(clip));
+  const header = ["ID", "TIME", "LEN", "SCORE", "SEL", "SOURCE", "LAYOUT", "SUBS", "THUMB", "RENDER"];
+  const rows = [[...header, ...(showQa ? ["QA"] : []), "TITLE"]];
   for (const clip of project.clips) {
     rows.push([
       clip.id,
@@ -356,6 +367,7 @@ function showProject(project: Project): void {
       clip.settings.subtitles ? clip.settings.captionStyle : "off",
       clip.thumbnail.file ?? "-",
       describeRender(clip, project.id),
+      ...(showQa ? [describeQa(qaOf(clip))] : []),
       clip.title,
     ]);
   }
@@ -364,6 +376,12 @@ function showProject(project: Project): void {
     if (clip.render.status !== "error") continue;
     console.log(`  render error for clip ${clip.id}:`);
     console.log((clip.render.error ?? "unknown").trim().replace(/^/gm, "    "));
+  }
+  for (const clip of project.clips) {
+    const qa = qaOf(clip);
+    if (!qa || qa.passed) continue;
+    console.log(`  quality checks for clip ${clip.id}:`);
+    for (const fault of qa.faults) console.log(`    - [${fault.check}] ${fault.detail}`);
   }
 }
 
@@ -482,7 +500,7 @@ const COMMANDS: Record<string, CommandSpec> = {
   },
 
   new: {
-    flags: { lang: "value", clips: "value", min: "value", max: "value", "no-highlights": "bool" },
+    flags: { lang: "value", clips: "value", min: "value", max: "value", "no-highlights": "bool", advanced: "bool" },
     args: [1, Infinity],
     async run(inputs, flags) {
       const raw: Record<string, unknown> = {};
@@ -498,7 +516,10 @@ const COMMANDS: Record<string, CommandSpec> = {
         let project = await createProject(input, options);
         console.error(`Project ${project.id}: ${project.input}`);
         try {
-          project = await pipelineWithProgress(project, { skipHighlights: flags["no-highlights"] === true });
+          project = await pipelineWithProgress(project, {
+            skipHighlights: flags["no-highlights"] === true,
+            advanced: flags.advanced === true,
+          });
         } catch (error) {
           if (abort.signal.aborted) throw error;
           failures++;
@@ -516,7 +537,14 @@ const COMMANDS: Record<string, CommandSpec> = {
   },
 
   rerun: {
-    flags: { from: "value", clips: "value", min: "value", max: "value", "no-highlights": "bool" },
+    flags: {
+      from: "value",
+      clips: "value",
+      min: "value",
+      max: "value",
+      "no-highlights": "bool",
+      advanced: "bool",
+    },
     args: [1, 1],
     async run([id], flags) {
       const from = flags.from as StageId | undefined;
@@ -531,7 +559,11 @@ const COMMANDS: Record<string, CommandSpec> = {
       await updateProject(project.id, (p) => {
         p.options = options;
       });
-      project = await pipelineWithProgress(project, { from, skipHighlights: flags["no-highlights"] === true });
+      project = await pipelineWithProgress(project, {
+        from,
+        skipHighlights: flags["no-highlights"] === true,
+        advanced: flags.advanced === true,
+      });
       if (json) return print(project);
       console.log(`${project.id}  ${stageSummary(project)}  ${project.clips.length} clips`);
     },
@@ -917,7 +949,7 @@ const COMMANDS: Record<string, CommandSpec> = {
   },
 
   render: {
-    flags: { clips: "value" },
+    flags: { clips: "value", advanced: "bool" },
     args: [1, 1],
     async run([id], flags) {
       let project = await getProject(id!);
@@ -931,7 +963,7 @@ const COMMANDS: Record<string, CommandSpec> = {
       for (const clipId of clipIds) {
         const stop = trackRender(project.id, clipId);
         try {
-          project = await renderProjectClip(project.id, clipId, abort.signal);
+          project = await renderProjectClip(project.id, clipId, abort.signal, { advanced: flags.advanced === true });
           const file = project.clips.find((clip) => clip.id === clipId)?.render.file ?? "";
           outputs.push({ clipId, file: join(projectPaths(project.id).clipsDir, file) });
         } catch (error) {

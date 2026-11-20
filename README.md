@@ -11,7 +11,7 @@ Free and open source. If it saves you time, please support development:
 
 <!-- screenshot: docs/screenshot-editor.png -->
 
-**Contents:** [What it does](#what-it-does) · [Requirements](#requirements) · [Quick start](#quick-start) · [Web app](#using-the-web-app) · [Settings](#settings-dialog) · [Highlight AI](#highlight-ai-options) · [CLI](#cli-reference) · [AI agent skill](#ai-agent-skill) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [Responsible use](#responsible-use) · [How it works](#how-it-works) · [Contributing](#contributing) · [License](#license)
+**Contents:** [What it does](#what-it-does) · [Requirements](#requirements) · [Quick start](#quick-start) · [Web app](#using-the-web-app) · [Settings](#settings-dialog) · [Highlight AI](#highlight-ai-options) · [Advanced mode](#advanced-mode) · [CLI](#cli-reference) · [AI agent skill](#ai-agent-skill) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [Responsible use](#responsible-use) · [How it works](#how-it-works) · [Contributing](#contributing) · [License](#license)
 
 ## What it does
 
@@ -136,6 +136,7 @@ Click the gear icon at the top right of any page. No `.env` file is needed.
 | **Prompts**       | The guidance the Highlight AI gets: what makes a good moment, and the tone, style and hashtag taste for post text. **Reset to default** restores the built-in text. The answer format, time format, clip length limits, language and platform limits are added automatically after your text, so a prompt cannot break parsing. |
 | **Transcription** | The speech model, with sizes: models download from inside the dialog. The default language for new projects.                                                                                                                                                                                                                    |
 | **Rendering**     | How many clips render at the same time (1 to 4). More is faster on a strong computer but uses more memory.                                                                                                                                                                                                                      |
+| **Advanced**      | Off by default. One **Advanced mode** switch, and under it a checkbox per feature: **Events**, **Quality checks** and the loudness target. See [Advanced mode](#advanced-mode).                                                                                                                                                 |
 | **About**         | Version, address, the projects and models folders, links to the source and to support the project.                                                                                                                                                                                                                              |
 
 - Settings are saved in `<workspace>/settings.json` with file mode `0600` (it can hold an API key). The key stays on your computer and is never sent back to the browser.
@@ -175,6 +176,19 @@ LLM_API_KEY=sk-ant-...
 LLM_MODEL=<a Claude model id>
 ```
 
+## Advanced mode
+
+Extra analysis for people who want more. It is off by default, and with it off every command, prompt and render is exactly what it was before. Turn it on with the **Advanced mode** switch in Settings > Advanced, then tick the features you want. A feature only runs when the switch and its own checkbox are both on.
+
+| Feature            | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Events**         | One ffmpeg pass over the source finds loud impacts (a bass thud together with a jolt in the picture), quiet stretches and frozen stretches. They are saved next to the transcript as `events.json` (measured once per download) and shown to the Highlight AI and to AI edit next to the loudness marks. Needs the Highlight AI: with it off the checkbox stays unused.                                                                                           |
+| **Quality checks** | After each render the finished mp4 is measured: one-frame flashes and black frames, frozen pictures, integrated loudness against the target (default -14 LUFS, +/-2 LU), true peak above -1 dBTP, and sound effects or voice effects more than 6 LU louder than the speech under them. Flashes, looks, intro and outro videos and the joins between intro, teaser and clip are intended and are skipped. It reports faults only: nothing is fixed or re-rendered. |
+
+- The loudness target is a setting (-30 to -5 LUFS, default -14). Only Spotify documents -14 as its own level; no official figure was found for YouTube, TikTok or Instagram, so treat it as a starting point.
+- Faults are stored on the clip (`clip.qa` in `project.json`) and shown by `clip show <id>`: a **QA** column (`ok`, `3 faults`, `-` for never checked) and one line per fault below the table. A new render replaces the report, and so does any change that makes the render stale. If a check cannot run (for example ffmpeg fails), the clip stays rendered and the project gets a warning.
+- `--advanced` on `clip new`, `clip rerun` and `clip render` turns the master switch on for that one run. The feature checkboxes still decide what runs, and nothing is saved to settings.
+
 ## CLI reference
 
 Everything the web app does is available from the terminal and works on the same projects: changes made by the CLI show up live in an open browser tab.
@@ -192,20 +206,20 @@ Exit codes: `0` ok, `1` failure, `2` usage error. Times are seconds (`83.5`) or 
 
 **Create and run projects**
 
-| Command                                                                                           | Purpose                                                                                                                                                                        |
-| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `clip new <url\|file>... [--lang auto] [--clips auto\|N] [--min 20] [--max 60] [--no-highlights]` | Create projects and run the pipeline to the end. `--no-highlights` skips picking moments                                                                                       |
-| `clip rerun <id> [--from <stage>] [--clips auto\|N] [--min S] [--max S] [--no-highlights]`        | Run again. Without `--from` it resumes at the first unfinished stage. Stages: `download`, `transcribe`, `highlights`, `webcam`. Rerunning highlights replaces non-manual clips |
-| `clip list`                                                                                       | Projects: id, title, duration, stage status, clip counts                                                                                                                       |
-| `clip rm <id>`                                                                                    | Delete the project and its files                                                                                                                                               |
+| Command                                                                                                        | Purpose                                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `clip new <url\|file>... [--lang auto] [--clips auto\|N] [--min 20] [--max 60] [--no-highlights] [--advanced]` | Create projects and run the pipeline to the end. `--no-highlights` skips picking moments. `--advanced` turns [Advanced mode](#advanced-mode) on for this run                                                   |
+| `clip rerun <id> [--from <stage>] [--clips auto\|N] [--min S] [--max S] [--no-highlights] [--advanced]`        | Run again. Without `--from` it resumes at the first unfinished stage. Stages: `download`, `transcribe`, `highlights`, `webcam`. Rerunning highlights replaces non-manual clips. `--advanced` as for `clip new` |
+| `clip list`                                                                                                    | Projects: id, title, duration, stage status, clip counts                                                                                                                                                       |
+| `clip rm <id>`                                                                                                 | Delete the project and its files                                                                                                                                                                               |
 
 **Inspect**
 
-| Command                                         | Purpose                                                                          |
-| ----------------------------------------------- | -------------------------------------------------------------------------------- |
-| `clip show <id>`                                | Stages, webcam, warnings, clips table                                            |
-| `clip transcript <id> [--from T] [--to T]`      | Timed transcript with loudness marks; with `--json` the transcript for the range |
-| `clip frame <id> <T> <out.jpg> [--crop webcam]` | Write the frame at time `T`, optionally cropped to the webcam                    |
+| Command                                         | Purpose                                                                                                                    |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `clip show <id>`                                | Stages, webcam, warnings, clips table (with a QA column once a clip has been checked, see [Advanced mode](#advanced-mode)) |
+| `clip transcript <id> [--from T] [--to T]`      | Timed transcript with loudness marks; with `--json` the transcript for the range                                           |
+| `clip frame <id> <T> <out.jpg> [--crop webcam]` | Write the frame at time `T`, optionally cropped to the webcam                                                              |
 
 **Clips and look**
 
@@ -228,7 +242,7 @@ Exit codes: `0` ok, `1` failure, `2` usage error. Times are seconds (`83.5`) or 
 
 | Command                                                                                                                            | Purpose                                                                                                                                                                                                                        |
 | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `clip render <id> [--clips a,b\|all]`                                                                                              | Render the selected clips one after another and print the files                                                                                                                                                                |
+| `clip render <id> [--clips a,b\|all] [--advanced]`                                                                                 | Render the selected clips one after another and print the files. `--advanced` turns [Advanced mode](#advanced-mode) on for this run (quality checks)                                                                           |
 | `clip thumbnail <id> [--clips a,b\|all] [--time T\|auto] [--text "..."] [--no-text] [--title-text] [--style <id>] [--text-y 0..1]` | Make 1080x1920 cover images and print the files                                                                                                                                                                                |
 | `clip social <id> [--clips a,b\|all] [--language xx]`                                                                              | Write Instagram, TikTok and YouTube Shorts post text (caption or title, description, hashtags) with the Highlight AI and store it on each clip. Default: selected clips; language: the video's, or a code such as `en` or `id` |
 
